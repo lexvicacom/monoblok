@@ -19,12 +19,14 @@ static bool sid_eq(const mb_subscription *sub, mb_slice sid) {
 
 bool mb_router_subject_has_lvc_prefix(mb_slice subject) {
     static const char prefix[] = MB_LVC_PREFIX;
-    return mb_slice_has_prefix(subject, prefix, sizeof prefix - 1);
+    return subject.len != 0 && subject.ptr[0] == (uint8_t)prefix[0] &&
+           mb_slice_has_prefix(subject, prefix, sizeof prefix - 1);
 }
 
 bool mb_router_subject_has_stats_prefix(mb_slice subject) {
     static const char prefix[] = MB_STATS_PREFIX;
-    return mb_slice_has_prefix(subject, prefix, sizeof prefix - 1);
+    return subject.len != 0 && subject.ptr[0] == (uint8_t)prefix[0] &&
+           mb_slice_has_prefix(subject, prefix, sizeof prefix - 1);
 }
 
 static mb_slice lvc_inner_subject(mb_slice subject) {
@@ -969,11 +971,13 @@ bool mb_router_publish_with_options(mb_router *router, mb_slice subject, mb_slic
 
 bool mb_router_publish_with_reply_and_options(mb_router *router, mb_slice subject, mb_slice payload, mb_slice reply_to,
                                               mb_router_publish_options options) {
-    if (!mb_proto_subject_valid(subject, false)) {
-        return false;
-    }
-    if (reply_to.len != 0 && !mb_proto_subject_valid(reply_to, false)) {
-        return false;
+    if (!options.prevalidated) {
+        if (!mb_proto_subject_valid(subject, false)) {
+            return false;
+        }
+        if (reply_to.len != 0 && !mb_proto_subject_valid(reply_to, false)) {
+            return false;
+        }
     }
     if (mb_router_subject_has_lvc_prefix(subject) || !lvc_store(router, subject, payload)) {
         return false;

@@ -169,6 +169,76 @@ static void test_parse_malformed_pub_trailer(void) {
     CHECK(r.status == MB_PARSE_MALFORMED);
 }
 
+static void test_subject_valid_single_pass(void) {
+    CHECK(mb_proto_subject_valid(lit("a"), false));
+    CHECK(mb_proto_subject_valid(lit("a.b.c"), false));
+    CHECK(mb_proto_subject_valid(lit("a.\xc3\xa9"), false));
+    CHECK(!mb_proto_subject_valid(lit(""), false));
+    CHECK(!mb_proto_subject_valid(lit("."), false));
+    CHECK(!mb_proto_subject_valid(lit(".a"), false));
+    CHECK(!mb_proto_subject_valid(lit("a."), false));
+    CHECK(!mb_proto_subject_valid(lit("a..b"), false));
+    CHECK(!mb_proto_subject_valid(lit("a b"), false));
+    CHECK(!mb_proto_subject_valid(lit("a\tb"), false));
+    CHECK(!mb_proto_subject_valid(lit("a\x7f"), false));
+    CHECK(!mb_proto_subject_valid(lit("a.*"), false));
+    CHECK(!mb_proto_subject_valid(lit("a.>"), false));
+    CHECK(mb_proto_subject_valid(lit("a.*"), true));
+    CHECK(mb_proto_subject_valid(lit("*.b"), true));
+    CHECK(mb_proto_subject_valid(lit("a.*.c"), true));
+    CHECK(mb_proto_subject_valid(lit("a.>"), true));
+    CHECK(mb_proto_subject_valid(lit(">"), true));
+    CHECK(!mb_proto_subject_valid(lit("a.>.b"), true));
+    CHECK(!mb_proto_subject_valid(lit("a.b*"), true));
+    CHECK(!mb_proto_subject_valid(lit("a.*b"), true));
+    CHECK(!mb_proto_subject_valid(lit("a.b>"), true));
+    CHECK(!mb_proto_subject_valid(lit("a.>b"), true));
+    CHECK(!mb_proto_subject_valid(lit("**"), true));
+}
+
+static void test_parse_verbs_case_and_length(void) {
+    const char *ping = "pInG\r\n";
+    CHECK(mb_parse_client_op((const uint8_t *)ping, strlen(ping)).status == MB_PARSE_OK);
+    const char *pub = "pub foo 1\r\nx\r\n";
+    mb_parse_result r = mb_parse_client_op((const uint8_t *)pub, strlen(pub));
+    CHECK(r.status == MB_PARSE_OK && r.op.kind == MB_OP_PUB);
+    const char *sub = "SuB foo 1\r\n";
+    r = mb_parse_client_op((const uint8_t *)sub, strlen(sub));
+    CHECK(r.status == MB_PARSE_OK && r.op.kind == MB_OP_SUB);
+    const char *unsub = "unsub 1\r\n";
+    r = mb_parse_client_op((const uint8_t *)unsub, strlen(unsub));
+    CHECK(r.status == MB_PARSE_OK && r.op.kind == MB_OP_UNSUB);
+    const char *conn = "connect {}\r\n";
+    r = mb_parse_client_op((const uint8_t *)conn, strlen(conn));
+    CHECK(r.status == MB_PARSE_OK && r.op.kind == MB_OP_CONNECT);
+    // Same lengths as real verbs but different bytes, and bytes that only differ in case bit 0x20.
+    const char *bad[] = {"PUC foo 1\r\n", "SU@ foo 1\r\n", "PONG\r\n", "UNSUC 1\r\n", "CONNECS {}\r\n", "PUB\x90 foo 1\r\n"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i += 1) {
+        CHECK(mb_parse_client_op((const uint8_t *)bad[i], strlen(bad[i])).status == MB_PARSE_UNKNOWN);
+    }
+}
+
+static void test_parse_line_without_newline_is_need_more(void) {
+    CHECK(mb_parse_client_op((const uint8_t *)"PING", 4).status == MB_PARSE_NEED_MORE);
+    CHECK(mb_parse_client_op((const uint8_t *)"", 0).status == MB_PARSE_NEED_MORE);
+}
+
+static void test_router_publish_prevalidated_skips_checks_only_when_asked(void) {
+    mb_router router;
+    mb_router_init(&router);
+    mb_router_conn conn = {0};
+    CHECK(mb_router_subscribe(&router, &conn, lit("a.>"), lit("1")));
+    CHECK(mb_router_publish_with_reply_and_options(&router, lit("a.b"), lit("x"), (mb_slice){0},
+                                                   (mb_router_publish_options){.prevalidated = true}));
+    CHECK(buf_contains(&conn.out, "MSG a.b 1 1\r\nx\r\n"));
+    // The default (not prevalidated) path still rejects invalid subjects.
+    CHECK(!mb_router_publish_with_reply_and_options(&router, lit("a..b"), lit("x"), (mb_slice){0},
+                                                    (mb_router_publish_options){0}));
+    CHECK(!mb_router_publish(&router, lit("a.*"), lit("x")));
+    mb_buf_free(&conn.out);
+    mb_router_free(&router);
+}
+
 static void test_write_msg(void) {
     mb_buf buf = {0};
     CHECK(mb_write_msg(&buf, lit("foo"), lit("1"), lit("hi")));
@@ -625,6 +695,10 @@ static void test_router_remove_conn(void) {
 }
 
 TEST_MAIN(unit,
+          test_subject_valid_single_pass,
+          test_parse_verbs_case_and_length,
+          test_parse_line_without_newline_is_need_more,
+          test_router_publish_prevalidated_skips_checks_only_when_asked,
           test_parse_ping,
           test_parse_connect,
           test_parse_sub,

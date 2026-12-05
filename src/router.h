@@ -110,6 +110,7 @@ typedef struct mb_router_publish_options {
     bool replaying;
     bool has_assumed_ts_ms;
     int64_t assumed_ts_ms;
+    bool prevalidated; // caller already ran mb_proto_subject_valid on subject and reply_to
 } mb_router_publish_options;
 
 // Routing index: literals, first-token wildcards, and global wildcards.

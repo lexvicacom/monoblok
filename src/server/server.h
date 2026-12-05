@@ -83,6 +83,11 @@ typedef struct mb_server {
     mb_server_stats_refresh_fn stats_refresh;
     void *stats_refresh_ctx;
     bool patchbay_timer_started;
+    // Per-read-batch clock cache for the publish hot path (see mb_server_clock_batch_begin).
+    bool clock_batch;
+    bool clock_stale;
+    unsigned clock_budget;
+    int64_t clock_wall_ms;
     bool snapshot_timer_started;
     bool stats_timer_started;
     bool listener_started;
@@ -113,6 +118,11 @@ bool mb_auth_token_matches(const mb_auth_config *auth, mb_slice token);
 bool mb_auth_user_pass_matches(const mb_auth_config *auth, mb_slice user, mb_slice pass);
 mb_client_publish_status mb_server_client_publish(mb_server *server, mb_slice subject, mb_slice payload, mb_slice reply_to);
 int64_t mb_wall_clock_ms(void);
+// Bracket the processing of one socket read. Inside a batch, client publishes share a
+// cached loop/wall clock refreshed on entry and every MB_CLOCK_REFRESH_PUBS publishes
+// instead of two clock syscalls per message. Outside a batch every publish reads fresh.
+void mb_server_clock_batch_begin(mb_server *server);
+void mb_server_clock_batch_end(mb_server *server);
 uint64_t mb_server_patchbay_now_ms(mb_server *server);
 void mb_server_set_patchbay_clock_offset(mb_server *server, int64_t offset_ms);
 void mb_server_reschedule_patchbay_clock(mb_server *server);

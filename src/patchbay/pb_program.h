@@ -16,6 +16,7 @@ typedef struct pb_rule {
     uint64_t eval_failures; // runtime eval failures, drives the log rate limit
     uint64_t every_ms;      // nonzero for (every :ms N ...) rules: empty filter, never matched to publishes
     bool reentrant;
+    bool filter_literal; // filter has no wildcards: match by plain equality, set in rule_vec_append
     pb_eval_state state;
 } pb_rule;
 

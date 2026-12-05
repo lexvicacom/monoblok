@@ -1,0 +1,25 @@
+=== Host ===
+
+macOS 27.0 
+arm64 · 10 cores · 16 GB
+
+monoblok 0.0.0 (Darwin/arm64 AppleClang 17.0.0.17000013 Release)
+nats cli 0.3.2
+monoblok libuv mode: platform default
+
+Running monoblok benchmarks...
+Running monoblok+patchbay (1 rule) benchmarks...
+Running monoblok+patchbay (50 rules) benchmarks...
+
+=== Results (msgs/sec) ===
+
+Workload                no patchbay       1 rule       Δ     50 rules       Δ
+--------                -----------       ------      ---     --------      ---
+1 pub × 1M × 64B        6,450,265    6,324,724      -2%    6,403,606      -1%
+2 pub × 500k × 64B      9,267,690    8,862,884      -4%    9,046,676      -2%
+8 pub × 200k × 128B     9,527,306    7,420,473     -22%    6,907,985     -27%
+1 pub → 1 sub           4,531,879    4,410,452      -3%    4,379,464      -3%
+1 pub → 10 subs        14,883,416   15,341,188      +3%   15,045,861      +1%
+1 pub → 50 subs        15,709,347   15,318,181      -2%   15,878,405      +1%
+
+NOTE: If numbers seem low, ensure a release build (cmake --build build --target monoblok)

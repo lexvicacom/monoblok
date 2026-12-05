@@ -184,6 +184,24 @@ bool mb_server_emit_stats(mb_server *server) {
     return ok;
 }
 
+#define MB_CLOCK_REFRESH_PUBS 128u
+
+static void clock_refresh(mb_server *server) {
+    uv_update_time(&server->loop);
+    server->clock_wall_ms = mb_wall_clock_ms();
+}
+
+void mb_server_clock_batch_begin(mb_server *server) {
+    server->clock_batch = true;
+    server->clock_stale = true;
+}
+
+void mb_server_clock_batch_end(mb_server *server) {
+    server->clock_batch = false;
+}
+
+// Subject and reply_to must already be validated by the caller (the NATS parser
+// and the HTTP path decoder both do), so the router skips re-validating them.
 mb_client_publish_status mb_server_client_publish(mb_server *server, mb_slice subject, mb_slice payload, mb_slice reply_to) {
     if (!server->client_pubs_enabled) {
         return MB_CLIENT_PUBLISH_DISABLED;
@@ -194,13 +212,22 @@ mb_client_publish_status mb_server_client_publish(mb_server *server, mb_slice su
     if (mb_router_subject_has_stats_prefix(subject)) {
         return MB_CLIENT_PUBLISH_STATS_READ_ONLY;
     }
-    if (!mb_router_publish_with_reply(&server->router, subject, payload, reply_to)) {
+    if (!mb_router_publish_with_reply_and_options(&server->router, subject, payload, reply_to,
+                                                  (mb_router_publish_options){.prevalidated = true})) {
         return MB_CLIENT_PUBLISH_ROUTER_FAILED;
     }
     server->total_pubs += 1;
-    uv_update_time(&server->loop);
+    if (server->program == NULL || server->program->len == 0) {
+        return MB_CLIENT_PUBLISH_OK; // no rules: nothing needs a clock
+    }
+    if (!server->clock_batch || server->clock_stale || server->clock_budget == 0) {
+        clock_refresh(server);
+        server->clock_stale = false;
+        server->clock_budget = MB_CLOCK_REFRESH_PUBS;
+    }
+    server->clock_budget -= 1;
     if (!pb_program_eval_publish(server->program, &server->router, subject, payload,
-                                 mb_server_patchbay_now_ms(server), mb_wall_clock_ms(),
+                                 mb_server_patchbay_now_ms(server), server->clock_wall_ms,
                                  (pb_program_eval_options){.reply_to = reply_to})) {
         return MB_CLIENT_PUBLISH_PATCHBAY_FAILED;
     }

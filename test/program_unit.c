@@ -57,6 +57,39 @@ static void load_program(pb_program *program, const char *src) {
     mb_test_temp_free(&temp);
 }
 
+static void test_literal_and_wildcard_filters_match(void) {
+    pb_program program = {0};
+    load_program(&program, "(on \"a.b\" (publish! \"out.lit\" payload))\n"
+                           "(on \"a.*\" (publish! \"out.star\" payload))\n"
+                           "(on \"a.>\" (publish! \"out.tail\" payload))\n");
+
+    mb_router router;
+    mb_router_init(&router);
+    mb_router_conn conn = {0};
+    CHECK(mb_router_subscribe(&router, &conn, lit("out.>"), lit("1")));
+    CHECK(pb_program_eval_publish(&program, &router, lit("a.b"), lit("x"), 0, 0, (pb_program_eval_options){0}));
+    CHECK(buf_contains(&conn.out, "MSG out.lit 1 1\r\nx\r\n"));
+    CHECK(buf_contains(&conn.out, "MSG out.star 1 1\r\nx\r\n"));
+    CHECK(buf_contains(&conn.out, "MSG out.tail 1 1\r\nx\r\n"));
+    mb_buf_free(&conn.out);
+    conn.out = (mb_buf){0};
+
+    // A different literal and a longer subject must not hit the literal rule.
+    CHECK(pb_program_eval_publish(&program, &router, lit("a.bc"), lit("y"), 0, 0, (pb_program_eval_options){0}));
+    CHECK(!buf_contains(&conn.out, "MSG out.lit"));
+    CHECK(buf_contains(&conn.out, "MSG out.star 1 1\r\ny\r\n"));
+    mb_buf_free(&conn.out);
+    conn.out = (mb_buf){0};
+    CHECK(pb_program_eval_publish(&program, &router, lit("a.b.c"), lit("z"), 0, 0, (pb_program_eval_options){0}));
+    CHECK(!buf_contains(&conn.out, "MSG out.lit"));
+    CHECK(!buf_contains(&conn.out, "MSG out.star"));
+    CHECK(buf_contains(&conn.out, "MSG out.tail 1 1\r\nz\r\n"));
+
+    mb_buf_free(&conn.out);
+    mb_router_free(&router);
+    pb_program_free(&program);
+}
+
 static void test_reentry_is_opt_in(void) {
     pb_program program = {0};
     load_program(&program, "(on \"a\" (publish! \"b\" payload))\n"
@@ -1246,6 +1279,7 @@ static void test_regex_bad_patterns_fail_load(void) {
 }
 
 TEST_MAIN(program,
+          test_literal_and_wildcard_filters_match,
           test_regex_forms_load_and_run,
           test_regex_bad_patterns_fail_load,
           test_regex_budget_fails_closed,

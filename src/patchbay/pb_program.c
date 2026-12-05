@@ -31,7 +31,12 @@ enum {
 
 static void reset_scratch(pb_program *program) {
     pb_arena_reset(&program->scratch);
-    pb_arena_trim(&program->scratch, PB_PROGRAM_SCRATCH_RETAIN_BYTES);
+    // Trim only frees extra blocks or one oversized block; skip the walk in the common
+    // single-small-block case.
+    const pb_arena_block *head = program->scratch.head;
+    if (head != NULL && (head->next != NULL || head->cap > PB_PROGRAM_SCRATCH_RETAIN_BYTES)) {
+        pb_arena_trim(&program->scratch, PB_PROGRAM_SCRATCH_RETAIN_BYTES);
+    }
 }
 
 static bool slice_match(pb_slice filter, pb_slice subject) {
@@ -40,6 +45,8 @@ static bool slice_match(pb_slice filter, pb_slice subject) {
 }
 
 static bool rule_vec_append(pb_program *program, pb_rule rule) {
+    rule.filter_literal = mb_proto_subject_valid(
+        (mb_slice){.ptr = (const uint8_t *)rule.filter.ptr, .len = rule.filter.len}, false);
     if (!mb_array_reserve((void **)&program->rules, &program->cap, program->len + 1,
                           sizeof program->rules[0], 8)) {
         return false;
@@ -465,7 +472,8 @@ static bool eval_rule_for_publish(pb_program *program, mb_router *router, size_t
                                   pb_slice subject, pb_slice payload, pb_slice reply_to,
                                   uint64_t now_ms, int64_t wall_ms, size_t depth, bool replaying) {
     pb_rule *rule = &program->rules[rule_idx];
-    if (rule->every_ms != 0 || !slice_match(rule->filter, subject)) {
+    if (rule->every_ms != 0 ||
+        !(rule->filter_literal ? pb_slice_eq(rule->filter, subject) : slice_match(rule->filter, subject))) {
         return true;
     }
     publish_ctx pub = {

@@ -50,6 +50,19 @@ void *pb_arena_alloc(pb_arena *arena, size_t size, size_t align) {
         return NULL;
     }
 
+    // Fast path: the head block is where almost every allocation lands. Block
+    // sizes are bounded by a real malloc, so these sums cannot wrap.
+    pb_arena_block *head = arena->head;
+    if (head != NULL) {
+        const uintptr_t mask = (uintptr_t)align - 1;
+        const uintptr_t base = (uintptr_t)head->data;
+        const size_t off = (size_t)(((base + head->used + mask) & ~mask) - base);
+        if (off <= head->cap && size <= head->cap - off) {
+            head->used = off + size;
+            return head->data + off;
+        }
+    }
+
     for (pb_arena_block *b = arena->head; b != NULL; b = b->next) {
         size_t off = 0;
         if (!align_ptr_offset(b->data, b->used, align, &off)) {

@@ -43,6 +43,17 @@ static bool next_token(mb_slice *rest, mb_slice *tok) {
     return true;
 }
 
+/* Case-insensitive match against an uppercase literal of known length n
+ * (caller has already checked verb.len == n). */
+static inline bool verb_is(mb_slice verb, const char *upper, size_t n) {
+    for (size_t i = 0; i < n; i += 1) {
+        if ((verb.ptr[i] & 0xDF) != (uint8_t)upper[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool mb_proto_token_valid(mb_slice token) {
     if (token.len == 0) {
         return false;
@@ -57,38 +68,32 @@ bool mb_proto_token_valid(mb_slice token) {
 }
 
 bool mb_proto_subject_valid(mb_slice subject, bool allow_wildcards) {
-    if (subject.len == 0 || !mb_proto_token_valid(subject)) {
-        return false;
-    }
-    size_t start = 0;
-    while (start <= subject.len) {
-        size_t end = start;
-        while (end < subject.len && subject.ptr[end] != '.') {
-            end += 1;
-        }
-        const mb_slice tok = {.ptr = subject.ptr + start, .len = end - start};
-        if (tok.len == 0) {
+    // One pass: reject control/space/DEL bytes and empty tokens, and allow '*' / '>'
+    // only as a whole token ('>' only as the last one, both only when allowed).
+    const uint8_t *p = subject.ptr;
+    const size_t len = subject.len;
+    size_t tok_len = 0;
+    for (size_t i = 0; i < len; i += 1) {
+        const uint8_t c = p[i];
+        if (c <= ' ' || c == 0x7f) {
             return false;
         }
-        const bool star = tok.len == 1 && tok.ptr[0] == '*';
-        const bool tail = tok.len == 1 && tok.ptr[0] == '>';
-        if (star || tail) {
-            if (!allow_wildcards || (tail && end != subject.len)) {
+        if (c == '.') {
+            if (tok_len == 0) {
                 return false;
             }
-        } else {
-            for (size_t i = 0; i < tok.len; i += 1) {
-                if (tok.ptr[i] == '*' || tok.ptr[i] == '>') {
-                    return false;
-                }
+            tok_len = 0;
+            continue;
+        }
+        tok_len += 1;
+        if (c == '*' || c == '>') {
+            if (!allow_wildcards || tok_len != 1 || (i + 1 < len && p[i + 1] != '.') ||
+                (c == '>' && i + 1 != len)) {
+                return false;
             }
         }
-        if (end == subject.len) {
-            return true;
-        }
-        start = end + 1;
     }
-    return false;
+    return tok_len != 0;
 }
 
 static bool parse_usize(mb_slice s, size_t *out) {
@@ -245,10 +250,8 @@ static mb_parse_result parse_pub(const uint8_t *buf, size_t len, mb_slice rest, 
 }
 
 mb_parse_result mb_parse_client_op(const uint8_t *buf, size_t len) {
-    size_t nl = 0;
-    while (nl < len && buf[nl] != '\n') {
-        nl += 1;
-    }
+    const void *nlp = len == 0 ? NULL : memchr(buf, '\n', len);
+    const size_t nl = nlp == NULL ? len : (size_t)((const uint8_t *)nlp - buf);
     if (nl == len) {
         if (len > MB_MAX_CONTROL_LINE) {
             return (mb_parse_result){.status = MB_PARSE_CONTROL_LINE_TOO_LONG};
@@ -275,33 +278,46 @@ mb_parse_result mb_parse_client_op(const uint8_t *buf, size_t len) {
     if (!next_token(&rest, &verb)) {
         return (mb_parse_result){.status = MB_PARSE_MALFORMED};
     }
-    if (mb_slice_eq_ci_lit(verb, "PING")) {
-        rest = trim_spaces(rest);
-        if (rest.len != 0) {
-            return (mb_parse_result){.status = MB_PARSE_INVALID_ARGS};
+    /* Dispatch on length first; PUB is the hot path so it goes first. */
+    switch (verb.len) {
+    case 3:
+        if (verb_is(verb, "PUB", 3)) {
+            return parse_pub(buf, len, rest, line_end);
         }
-        return (mb_parse_result){
-            .status = MB_PARSE_OK,
-            .op = {.kind = MB_OP_PING},
-            .consumed = line_end,
-        };
-    }
-    if (mb_slice_eq_ci_lit(verb, "CONNECT")) {
-        rest = trim_spaces(rest);
-        return (mb_parse_result){
-            .status = MB_PARSE_OK,
-            .op = {.kind = MB_OP_CONNECT, .connect = rest},
-            .consumed = line_end,
-        };
-    }
-    if (mb_slice_eq_ci_lit(verb, "SUB")) {
-        return parse_sub(rest, line_end);
-    }
-    if (mb_slice_eq_ci_lit(verb, "UNSUB")) {
-        return parse_unsub(rest, line_end);
-    }
-    if (mb_slice_eq_ci_lit(verb, "PUB")) {
-        return parse_pub(buf, len, rest, line_end);
+        if (verb_is(verb, "SUB", 3)) {
+            return parse_sub(rest, line_end);
+        }
+        break;
+    case 4:
+        if (verb_is(verb, "PING", 4)) {
+            rest = trim_spaces(rest);
+            if (rest.len != 0) {
+                return (mb_parse_result){.status = MB_PARSE_INVALID_ARGS};
+            }
+            return (mb_parse_result){
+                .status = MB_PARSE_OK,
+                .op = {.kind = MB_OP_PING},
+                .consumed = line_end,
+            };
+        }
+        break;
+    case 5:
+        if (verb_is(verb, "UNSUB", 5)) {
+            return parse_unsub(rest, line_end);
+        }
+        break;
+    case 7:
+        if (verb_is(verb, "CONNECT", 7)) {
+            rest = trim_spaces(rest);
+            return (mb_parse_result){
+                .status = MB_PARSE_OK,
+                .op = {.kind = MB_OP_CONNECT, .connect = rest},
+                .consumed = line_end,
+            };
+        }
+        break;
+    default:
+        break;
     }
     return (mb_parse_result){.status = MB_PARSE_UNKNOWN};
 }

@@ -470,6 +470,7 @@ The saved low-end VPS runs reach the low millions of messages per second for bas
 The saved comparisons with nats-server show these trends:
 
 - **nats-server wins on pure publish throughput on big machines.** Multi-threaded acceptance and a more battle-hardened parse loop both help when there's no fan-out work to spread the cost over and there are spare cores to spread it across. On small ARM VPSes the gap narrows or disappears: nats-server has less parallelism to exploit, and monoblok has less coordination overhead to pay.
+- **With several concurrent publishers monoblok's single-threaded loop does well on small and mid-size machines.** On a 10-core Apple Silicon Mac the saved run shows 10.8M msgs/sec against nats-server's 6.8M at 8 publishers (+59%), and a sustained 8-publisher run reached 19.1M against 7.6M. With a single publisher both are limited by the load generator and land within a few percent of each other.
 - **The two are roughly comparable at low fan-out** (1-10 subscribers per publish).
 - **monoblok scales better with subscriber count.** Its fan-out model has low per-subscriber coordination overhead. Crossover happens somewhere around 10-30 subscribers; the further past that you go, the bigger monoblok's lead.
 

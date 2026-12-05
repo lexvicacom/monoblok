@@ -251,7 +251,7 @@ static void set_client_ip(mb_conn *conn) {
     }
 }
 
-static void process_rx(mb_conn *conn) {
+static void process_rx_inner(mb_conn *conn) {
     size_t cursor = 0;
     while (cursor < conn->rx.len) {
         const mb_parse_result result = mb_parse_client_op(conn->rx.ptr + cursor, conn->rx.len - cursor);
@@ -291,6 +291,12 @@ static void process_rx(mb_conn *conn) {
     if (conn->rx.len > MB_MAX_RX) {
         mb_conn_begin_close(conn);
     }
+}
+
+static void process_rx(mb_conn *conn) {
+    mb_server_clock_batch_begin(conn->server);
+    process_rx_inner(conn);
+    mb_server_clock_batch_end(conn->server);
 }
 
 static bool start_reading(mb_conn *conn) {
