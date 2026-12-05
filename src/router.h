@@ -134,6 +134,10 @@ typedef struct mb_router {
     size_t queue_cap;
     uint64_t kick_epoch;
     uint64_t queue_rng;
+    // Cumulative local deliveries queued and pending-limit disconnects.
+    uint64_t out_msgs;
+    uint64_t out_bytes;
+    uint64_t slow_consumers;
     size_t sub_count;
     mb_lvc_entry *lvc;
     size_t lvc_len;

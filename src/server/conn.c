@@ -92,6 +92,7 @@ static bool close_if_slow_consumer(mb_conn *conn) {
     if (pending <= MB_MAX_PENDING) {
         return false;
     }
+    conn->server->router.slow_consumers += 1;
     fprintf(stderr, "warn: conn %" PRIu64 " slow consumer, closing: pending=%zuB cap=%zuB\n",
             conn->client_id, pending, (size_t)MB_MAX_PENDING);
     mb_conn_begin_close(conn);

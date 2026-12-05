@@ -1,27 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(MONOBLOK_FALLBACK_VERSION "0.0.0")
-set(MONOBLOK_DETECTED_VERSION "${MONOBLOK_FALLBACK_VERSION}")
-find_package(Git QUIET)
-if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-  execute_process(
-    COMMAND "${GIT_EXECUTABLE}" describe --tags --exact-match HEAD
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    RESULT_VARIABLE MB_GIT_TAG_RESULT
-    OUTPUT_VARIABLE MB_GIT_TAG
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-  )
-  if(MB_GIT_TAG_RESULT EQUAL 0)
-    string(REGEX REPLACE "^v" "" MB_GIT_TAG_VERSION "${MB_GIT_TAG}")
-    if(MB_GIT_TAG_VERSION MATCHES "^[0-9]+(\\.[0-9]+){0,3}$")
-      set(MONOBLOK_DETECTED_VERSION "${MB_GIT_TAG_VERSION}")
-    endif()
-  endif()
-endif()
-set(MONOBLOK_VERSION "${MONOBLOK_DETECTED_VERSION}" CACHE STRING "monoblok version")
+project(monoblok LANGUAGES C)
 
-project(monoblok VERSION "${MONOBLOK_VERSION}" LANGUAGES C)
+find_package(Git QUIET)
+set(MONOBLOK_VERSION "" CACHE STRING "Override the detected monoblok version")
+set(MONOBLOK_GIT_COMMIT "" CACHE STRING "Git revision for builds without a checkout")
 
 find_package(OpenSSL 1.1.1...<4 REQUIRED)
 
@@ -47,7 +30,19 @@ if(NOT CMAKE_BUILD_TYPE)
   set(MB_BUILD_INFO "${MB_BUILD_PLATFORM}/${MB_BUILD_ARCH} ${MB_BUILD_COMPILER} ${MB_BUILD_TYPE}")
 endif()
 
-configure_file(src/mb_version.h.in generated/mb_version.h @ONLY)
+# Refresh the Git revision on incremental builds without recompiling when it is unchanged.
+add_custom_target(monoblok-version
+  COMMAND "${CMAKE_COMMAND}"
+    "-DMB_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+    "-DMB_VERSION_HEADER=${CMAKE_CURRENT_BINARY_DIR}/generated/mb_version.h"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+    "-DMONOBLOK_VERSION=${MONOBLOK_VERSION}"
+    "-DMONOBLOK_GIT_COMMIT=${MONOBLOK_GIT_COMMIT}"
+    "-DMB_BUILD_INFO=${MB_BUILD_INFO}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/monoblok-version.cmake"
+  BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/generated/mb_version.h"
+  VERBATIM
+)
 
 if(MB_ASAN)
   add_compile_options(-fsanitize=address,undefined)
@@ -122,6 +117,7 @@ set_target_properties(yyjson PROPERTIES C_STANDARD 17)
 target_include_directories(yyjson PUBLIC vendor/yyjson/src)
 
 add_library(monoblok_core STATIC ${MB_CORE})
+add_dependencies(monoblok_core monoblok-version)
 target_include_directories(monoblok_core PUBLIC src)
 target_include_directories(monoblok_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_options(monoblok_core PRIVATE ${MB_WARNINGS})
@@ -258,6 +254,7 @@ add_executable(monoblok
   src/main.c
   src/server/server.c
 )
+add_dependencies(monoblok monoblok-version)
 target_link_libraries(monoblok PRIVATE patchbay_sexpr ${MB_UV_TARGET} ${MB_NATS_TARGET} OpenSSL::SSL OpenSSL::Crypto)
 target_compile_options(monoblok PRIVATE ${MB_WARNINGS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

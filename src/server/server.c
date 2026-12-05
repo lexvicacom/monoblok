@@ -3,6 +3,7 @@
 #include "conn.h"
 #include "http.h"
 #include "snapshot.h"
+#include "mb_version.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
+#include <time.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -200,6 +202,134 @@ void mb_server_clock_batch_end(mb_server *server) {
     server->clock_batch = false;
 }
 
+static bool format_utc(int64_t ms, char out[32]) {
+    const time_t seconds = (time_t)(ms / 1000);
+    struct tm tm = {0};
+    return gmtime_r(&seconds, &tm) != NULL && strftime(out, 32, "%Y-%m-%dT%H:%M:%SZ", &tm) != 0;
+}
+
+static bool monitoring_reply_allowed(mb_slice reply_to) {
+    return reply_to.len != 0 && !mb_router_subject_has_lvc_prefix(reply_to) &&
+           !mb_router_subject_has_stats_prefix(reply_to);
+}
+
+// A sample of process resource usage shared by discovery and VARZ.
+typedef struct mb_resource_stats {
+    size_t rss;
+    unsigned int cores;
+    double cpu;
+} mb_resource_stats;
+
+static double cpu_seconds(uv_timeval_t time) {
+    return (double)time.tv_sec + (double)time.tv_usec / 1000000.0;
+}
+
+static mb_resource_stats sample_resources(mb_server *server) {
+    mb_resource_stats stats = {.cores = uv_available_parallelism()};
+    (void)uv_resident_set_memory(&stats.rss);
+
+    const uint64_t now = uv_hrtime();
+    const uint64_t elapsed = now - server->cpu_sample_hrtime;
+    uv_rusage_t usage;
+    // Reuse a recent CPU sample when discovery and VARZ are queried together.
+    if (elapsed >= 100000000 && uv_getrusage(&usage) == 0) {
+        const double seconds = cpu_seconds(usage.ru_utime) + cpu_seconds(usage.ru_stime);
+        server->cpu_percent = (seconds - server->cpu_sample_seconds) * 1e11 / (double)elapsed;
+        server->cpu_sample_seconds = seconds;
+        server->cpu_sample_hrtime = now;
+    }
+    stats.cpu = server->cpu_percent;
+    return stats;
+}
+
+// Discovery uses the NATS ServerStatsMsg shape.
+static bool publish_server_ping(mb_server *server, mb_slice reply_to) {
+    if (!monitoring_reply_allowed(reply_to)) {
+        return true;
+    }
+    char now[32];
+    char start[32];
+    if (!format_utc(mb_wall_clock_ms(), now) || !format_utc(server->started_wall_ms, start)) {
+        return false;
+    }
+    const mb_resource_stats resource = sample_resources(server);
+    char json[1536];
+    const int n = snprintf(json, sizeof json,
+        "{\"server\":{\"name\":\"%s\",\"host\":\"%s\",\"id\":\"%s\",\"ver\":\"%s\","
+        "\"tags\":[\"monoblok\"],\"jetstream\":false,\"flags\":0,\"time\":\"%s\"},"
+        "\"statsz\":{\"start\":\"%s\",\"connections\":%zu,\"total_connections\":%" PRIu64 ","
+        "\"subscriptions\":%zu,\"cores\":%u,\"cpu\":%.3f,\"mem\":%zu,"
+        "\"received\":{\"msgs\":%" PRIu64 ",\"bytes\":%" PRIu64 "},"
+        "\"sent\":{\"msgs\":%" PRIu64 ",\"bytes\":%" PRIu64 "},\"slow_consumers\":%" PRIu64 "}}",
+        server->server_id, server->host, server->server_id, MB_VERSION, now, start,
+        server->conn_count, server->next_client_id - 1, server->router.sub_count,
+        resource.cores, resource.cpu, resource.rss, server->total_pubs, server->in_bytes,
+        server->router.out_msgs, server->router.out_bytes, server->router.slow_consumers);
+    if (n < 0 || (size_t)n >= sizeof json) {
+        return false;
+    }
+    return mb_router_publish(&server->router, reply_to,
+                             (mb_slice){.ptr = (const uint8_t *)json, .len = (size_t)n});
+}
+
+// A small NATS monitoring envelope, using only measurements this server owns.
+static bool publish_varz(mb_server *server, mb_slice reply_to) {
+    if (!monitoring_reply_allowed(reply_to)) {
+        return true;
+    }
+    char now[32];
+    char start[32];
+    if (!format_utc(mb_wall_clock_ms(), now) || !format_utc(server->started_wall_ms, start)) {
+        return false;
+    }
+    const uint64_t uptime = (uv_hrtime() - server->started_hrtime) / 1000000000u;
+    const mb_resource_stats resource = sample_resources(server);
+    char connect_urls[64] = "[]";
+    if (strcmp(server->host, "0.0.0.0") != 0) {
+        snprintf(connect_urls, sizeof connect_urls, "[\"%s:%u\"]", server->host, server->port);
+    }
+    char json[2048];
+    const int n = snprintf(json, sizeof json,
+        "{\"server\":{\"name\":\"%s\",\"host\":\"%s\",\"id\":\"%s\",\"ver\":\"%s\","
+        "\"tags\":[\"monoblok\"],\"jetstream\":false,\"flags\":0,\"time\":\"%s\"},"
+        "\"data\":{\"server_id\":\"%s\",\"server_name\":\"%s\",\"version\":\"%s\","
+        "\"git_commit\":\"%s\",\"go\":\"%s\",\"build\":\"%s\","
+        "\"server_type\":\"monoblok\",\"host\":\"%s\",\"port\":%u,"
+        "\"auth_required\":%s,\"tls_required\":%s,\"connect_urls\":%s,"
+        "\"max_connections\":%d,\"max_subscriptions\":%d,\"max_subscriptions_total\":%d,"
+        "\"max_payload\":%d,\"max_control_line\":%d,\"max_pending\":%d,"
+        "\"tls_timeout\":0,\"write_deadline\":0,"
+        "\"start\":\"%s\",\"now\":\"%s\",\"uptime\":\"%" PRIu64 "s\",\"connections\":%zu,"
+        "\"total_connections\":%" PRIu64 ",\"subscriptions\":%zu,"
+        "\"cores\":%u,\"cpu\":%.3f,\"mem\":%zu,"
+        "\"in_msgs\":%" PRIu64 ",\"in_bytes\":%" PRIu64 ","
+        "\"out_msgs\":%" PRIu64 ",\"out_bytes\":%" PRIu64 ",\"slow_consumers\":%" PRIu64 "}}",
+        server->server_id, server->host, server->server_id, MB_VERSION, now,
+        server->server_id, server->server_id, MB_VERSION, MB_GIT_COMMIT, MB_VERSION_TEXT, MB_BUILD_INFO,
+        server->host, server->port, server->auth.mode != MB_AUTH_NONE ? "true" : "false",
+        server->tls_enabled ? "true" : "false", connect_urls,
+        MB_MAX_CONNECTIONS, MB_MAX_SUBS_PER_CONN, MB_MAX_SUBS_TOTAL,
+        MB_MAX_PAYLOAD, MB_MAX_CONTROL_LINE, MB_MAX_PENDING,
+        start, now, uptime, server->conn_count, server->next_client_id - 1, server->router.sub_count,
+        resource.cores, resource.cpu, resource.rss, server->total_pubs, server->in_bytes,
+        server->router.out_msgs, server->router.out_bytes, server->router.slow_consumers);
+    if (n < 0 || (size_t)n >= sizeof json) {
+        return false;
+    }
+    return mb_router_publish(&server->router, reply_to,
+                             (mb_slice){.ptr = (const uint8_t *)json, .len = (size_t)n});
+}
+
+static bool is_targeted_varz(const mb_server *server, mb_slice subject) {
+    static const char prefix[] = "$SYS.REQ.SERVER.";
+    static const char suffix[] = ".VARZ";
+    const size_t id_len = sizeof server->server_id - 1;
+    return subject.len == sizeof prefix - 1 + id_len + sizeof suffix - 1 &&
+           memcmp(subject.ptr, prefix, sizeof prefix - 1) == 0 &&
+           memcmp(subject.ptr + sizeof prefix - 1, server->server_id, id_len) == 0 &&
+           memcmp(subject.ptr + sizeof prefix - 1 + id_len, suffix, sizeof suffix - 1) == 0;
+}
+
 // Subject and reply_to must already be validated by the caller (the NATS parser
 // and the HTTP path decoder both do), so the router skips re-validating them.
 mb_client_publish_status mb_server_client_publish(mb_server *server, mb_slice subject, mb_slice payload, mb_slice reply_to) {
@@ -217,6 +347,17 @@ mb_client_publish_status mb_server_client_publish(mb_server *server, mb_slice su
         return MB_CLIENT_PUBLISH_ROUTER_FAILED;
     }
     server->total_pubs += 1;
+    server->in_bytes += payload.len;
+    static const char ping_subject[] = "$SYS.REQ.SERVER.PING";
+    static const char varz_subject[] = "$SYS.REQ.SERVER.PING.VARZ";
+    if (subject.len == sizeof ping_subject - 1 && memcmp(subject.ptr, ping_subject, sizeof ping_subject - 1) == 0 &&
+        !publish_server_ping(server, reply_to)) {
+        return MB_CLIENT_PUBLISH_ROUTER_FAILED;
+    }
+    if (((subject.len == sizeof varz_subject - 1 && memcmp(subject.ptr, varz_subject, sizeof varz_subject - 1) == 0) ||
+         is_targeted_varz(server, subject)) && !publish_varz(server, reply_to)) {
+        return MB_CLIENT_PUBLISH_ROUTER_FAILED;
+    }
     if (server->program == NULL || server->program->len == 0) {
         return MB_CLIENT_PUBLISH_OK; // no rules: nothing needs a clock
     }
@@ -467,6 +608,13 @@ bool mb_server_init(mb_server *server, const char *host, unsigned int port, pb_p
     if (uv_loop_init(&server->loop) != 0) {
         goto fail;
     }
+    server->started_hrtime = uv_hrtime();
+    server->started_wall_ms = mb_wall_clock_ms();
+    server->cpu_sample_hrtime = server->started_hrtime;
+    uv_rusage_t usage;
+    if (uv_getrusage(&usage) == 0) {
+        server->cpu_sample_seconds = cpu_seconds(usage.ru_utime) + cpu_seconds(usage.ru_stime);
+    }
     if (uv_tcp_init(&server->loop, &server->listener) != 0) {
         goto fail_loop;
     }
@@ -549,6 +697,16 @@ bool mb_server_listen(mb_server *server) {
     if (listen_rc != 0) {
         fprintf(stderr, "listen failed: %s\n", uv_strerror(listen_rc));
         return false;
+    }
+    if (server->port == 0) {
+        struct sockaddr_in addr;
+        int addr_len = sizeof addr;
+        const int name_rc = uv_tcp_getsockname(&server->listener, (struct sockaddr *)&addr, &addr_len);
+        if (name_rc != 0) {
+            fprintf(stderr, "listener address lookup failed: %s\n", uv_strerror(name_rc));
+            return false;
+        }
+        server->port = ntohs(addr.sin_port);
     }
     server->listener_started = true;
     return true;

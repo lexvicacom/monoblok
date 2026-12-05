@@ -626,6 +626,8 @@ static bool emit_cached(mb_router *router, mb_router_conn *conn, mb_slice filter
         if (!mb_write_msg_prefixed(&conn->out, MB_LVC_PREFIX, sizeof(MB_LVC_PREFIX) - 1, subject, sid, payload)) {
             return false;
         }
+        router->out_msgs += 1;
+        router->out_bytes += payload.len;
     }
     return true;
 }
@@ -867,6 +869,7 @@ static bool queue_conn_close(mb_router *router, mb_router_conn *conn,
         return true;
     }
     conn->closed = true;
+    router->slow_consumers += 1;
     if (conn->close_fn == NULL || conn->close_seen_epoch == router->kick_epoch) {
         return true;
     }
@@ -905,6 +908,8 @@ static bool deliver_to_sub(mb_router *router, mb_subscription *sub, mb_slice sub
     if (!wrote) {
         return false;
     }
+    router->out_msgs += 1;
+    router->out_bytes += payload.len;
     sub->delivered += 1;
     if (sub->conn->kick_fn != NULL && sub->conn->kick_seen_epoch != router->kick_epoch) {
         sub->conn->kick_seen_epoch = router->kick_epoch;

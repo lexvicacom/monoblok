@@ -164,16 +164,20 @@ monoblok implements the NATS core pieces it needs to behave like a small broker.
 | headers | no |
 | `$LVC.*` last-value replay | yes, monoblok extension |
 | `$STATS.*` live counters | yes, monoblok extension |
+| `$SYS.REQ.SERVER.PING` | server discovery and partial stats summary |
+| `$SYS.REQ.SERVER.PING.VARZ`, `$SYS.REQ.SERVER.<id>.VARZ` | server information and runtime statistics |
 | bridge to real NATS | export-only |
 | import from real NATS | yes, as private patchbay ingress |
 | JetStream import | yes, as consumer-only patchbay ingress |
-
-Request-reply works through patchbay as well as plain pub/sub. A rule can read the request's reply subject as `reply-to`, and `(reply! VALUE)` publishes to it, so `(on "q.temp" (reply! (last "temp.kitchen")))` makes `nats req q.temp ""` answer with the latest cached kitchen temperature. `reply-to` is nil for imported messages, clock ticks, and `every` bodies.
 | TLS on the local server | yes, optional server cert/key |
 | auth on the local server | yes, optional global token or user/pass from environment |
 | HTTP/SSE adapter | yes, optional plain HTTP listener |
 | JetStream service for local clients | no |
 | clustering | no |
+
+Request-reply works through patchbay as well as plain pub/sub. A rule can read the request's reply subject as `reply-to`, and `(reply! VALUE)` publishes to it, so `(on "q.temp" (reply! (last "temp.kitchen")))` makes `nats req q.temp ""` answer with the latest cached kitchen temperature. `reply-to` is nil for imported messages, clock ticks, and `every` bodies.
+
+`$SYS.REQ.SERVER.PING` replies with a NATS-style `server` and `statsz` envelope containing the monoblok identity, version, start time, process CPU and resident memory, and connection, subscription, and traffic counts. `$SYS.REQ.SERVER.PING.VARZ` and `$SYS.REQ.SERVER.<id>.VARZ` reply with a `server` and `data` envelope with those details, the build's Git revision, uptime, and listener settings and limits. Traffic counts use accepted client publishes and queued local deliveries. Byte totals count message payloads. The targeted subject responds only when `<id>` matches this server's ID, as returned by discovery or `INFO`. Responses identify their implementation with `server.tags` and, for VARZ, `data.server_type`. Request options, including `exact_match`, are ignored. Other NATS system services are not implemented. These requests use ordinary local publish permissions: they are available to connected clients, and client publishes remain disabled in import mode.
 
 ### Simple auth for local NATS clients
 

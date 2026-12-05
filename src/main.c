@@ -51,7 +51,7 @@ static void usage(const char *argv0) {
 }
 
 static void version(void) {
-    printf("monoblok %s (%s)\n", MB_VERSION, MB_BUILD_INFO);
+    puts(MB_VERSION_TEXT);
 }
 
 static void banner(void) {

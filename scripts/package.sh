@@ -9,7 +9,7 @@ VERSION="${1:?usage: scripts/package.sh VERSION PLATFORM}"
 PLATFORM="${2:?usage: scripts/package.sh VERSION PLATFORM}"
 CMAKE_VERSION="${VERSION#v}"
 case "$CMAKE_VERSION" in
-    *[!0-9.]*|""|.*|*..*|*.) CMAKE_VERSION="0.0.0" ;;
+    *[!0-9.]*|""|.*|*..*|*.) CMAKE_VERSION="" ;;
 esac
 
 case "$PLATFORM" in
@@ -21,6 +21,9 @@ name="monoblok-${VERSION}-${PLATFORM}"
 
 rm -rf build-package
 cmake_args=(-DCMAKE_BUILD_TYPE=Release -DMONOBLOK_VERSION="${CMAKE_VERSION}")
+if [[ -n "${MONOBLOK_GIT_COMMIT:-}" ]]; then
+    cmake_args+=(-DMONOBLOK_GIT_COMMIT="$MONOBLOK_GIT_COMMIT")
+fi
 case "$PLATFORM" in
     macos-*) cmake_args+=(-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)") ;;
 esac

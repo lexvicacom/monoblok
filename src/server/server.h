@@ -73,6 +73,12 @@ typedef struct mb_server {
     uint64_t snapshot_every_ms;
     uint64_t stats_tick_ms;
     uint64_t total_pubs;
+    uint64_t in_bytes;
+    uint64_t cpu_sample_hrtime;
+    double cpu_sample_seconds;
+    double cpu_percent;
+    uint64_t started_hrtime;
+    int64_t started_wall_ms;
     int64_t patchbay_clock_offset_ms;
     const uint64_t *bridge_published;
     const uint64_t *bridge_dropped;

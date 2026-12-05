@@ -78,8 +78,9 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          export MONOBLOK_GIT_COMMIT="$(git rev-parse HEAD)"
           docker run --rm --platform linux/arm/v6 \
-            -e RELEASE_VERSION -v "$PWD:/work" -w /work \
+            -e MONOBLOK_GIT_COMMIT -e RELEASE_VERSION -v "$PWD:/work" -w /work \
             balenalib/raspberry-pi-debian:bookworm-build \
             bash -euc '
               apt-get update

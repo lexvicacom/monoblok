@@ -71,6 +71,86 @@ grep 'MSG $STATS.rules.0.suppressed 3 1' "$sub_out" >/dev/null
 grep '\$STATS is read-only' "$pub_out" >/dev/null
 grep 'info: loaded 1 patchbay form(s)' "$srv_out" >/dev/null
 
+python3 - "$port" "$("$bin" -V)" <<'PY'
+import json
+import socket
+import sys
+
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+stream = sock.makefile("rb")
+info = json.loads(stream.readline().removeprefix(b"INFO "))
+sock.sendall(b"CONNECT {}\r\nSUB _INBOX.varz 1\r\nPING\r\n")
+assert stream.readline() == b"PONG\r\n"
+request = b'{"exact_match":true}'
+sock.sendall(b"PUB $SYS.REQ.SERVER.PING.VARZ _INBOX.varz " + str(len(request)).encode() + b"\r\n" + request + b"\r\n")
+header = stream.readline().split()
+assert header[:3] == [b"MSG", b"_INBOX.varz", b"1"], header
+body = stream.read(int(header[3]))
+assert stream.read(2) == b"\r\n"
+result = json.loads(body)
+server, data = result["server"], result["data"]
+assert server["id"] == data["server_id"] == info["server_id"]
+assert server["ver"] == data["version"] == info["version"]
+assert "monoblok" in server["tags"] and data["server_type"] == "monoblok"
+assert data["connections"] >= 1 and data["subscriptions"] >= 1 and data["in_msgs"] >= 1
+assert data["port"] == int(sys.argv[1])
+assert data["git_commit"] == info["git_commit"]
+assert data["git_commit"] == "unknown" or all(c in "0123456789abcdef" for c in data["git_commit"])
+assert data["go"] == sys.argv[2] and data["build"] == info["build"]
+assert data["auth_required"] is False and data["tls_required"] is False
+assert data["connect_urls"] == [f"127.0.0.1:{data['port']}"]
+assert data["max_connections"] == 1024 and data["max_subscriptions"] == 4096
+assert data["max_payload"] == info["max_payload"] == 1048576
+assert data["cores"] >= 1 and data["mem"] > 0 and data["cpu"] >= 0
+assert data["tls_timeout"] == data["write_deadline"] == data["slow_consumers"] == 0
+assert data["in_bytes"] >= len(request) and data["out_msgs"] > 0 and data["out_bytes"] > 0
+
+probe = b"count this payload"
+sock.sendall(b"PUB _INBOX.varz " + str(len(probe)).encode() + b"\r\n" + probe + b"\r\n")
+assert stream.readline().split() == [b"MSG", b"_INBOX.varz", b"1", str(len(probe)).encode()]
+assert stream.read(len(probe) + 2) == probe + b"\r\n"
+
+sock.sendall(b"PUB $SYS.REQ.SERVER.PING _INBOX.varz 0\r\n\r\n")
+header = stream.readline().split()
+assert header[:3] == [b"MSG", b"_INBOX.varz", b"1"], header
+discovery = json.loads(stream.read(int(header[3])))
+assert stream.read(2) == b"\r\n"
+assert discovery["server"]["id"] == info["server_id"]
+assert discovery["server"]["ver"] == info["version"]
+assert "monoblok" in discovery["server"]["tags"]
+stats = discovery["statsz"]
+assert stats["start"] == data["start"]
+assert stats["connections"] >= 1 and stats["total_connections"] >= stats["connections"]
+assert stats["subscriptions"] >= 1
+assert stats["received"] == {"msgs": data["in_msgs"] + 2, "bytes": data["in_bytes"] + len(probe)}
+assert stats["sent"]["msgs"] >= data["out_msgs"] + 2
+assert stats["sent"]["bytes"] >= data["out_bytes"] + len(body) + len(probe)
+assert stats["cores"] == data["cores"] and stats["mem"] > 0
+
+target = b"$SYS.REQ.SERVER." + info["server_id"].encode() + b".VARZ"
+sock.sendall(b"PUB " + target + b" _INBOX.varz 0\r\n\r\n")
+header = stream.readline().split()
+assert header[:3] == [b"MSG", b"_INBOX.varz", b"1"], header
+targeted = json.loads(stream.read(int(header[3])))
+assert stream.read(2) == b"\r\n"
+assert targeted["server"]["id"] == targeted["data"]["server_id"] == info["server_id"]
+assert targeted["data"]["version"] == info["version"]
+assert targeted["data"]["server_type"] == "monoblok"
+
+# Requests without a reply, a different ID, or nearby subjects must not respond.
+wrong_id = info["server_id"][:-1] + ("0" if info["server_id"][-1] != "0" else "1")
+wrong_target = b"$SYS.REQ.SERVER." + wrong_id.encode() + b".VARZ"
+sock.sendall(b"PUB $SYS.REQ.SERVER.PING.VARZ 0\r\n\r\n"
+             b"PUB $SYS.REQ.SERVER.PING 0\r\n\r\n"
+             b"PUB " + target + b" 0\r\n\r\n"
+             b"PUB " + wrong_target + b" _INBOX.varz 0\r\n\r\n"
+             b"PUB " + target + b".OTHER _INBOX.varz 0\r\n\r\n"
+             b"PUB $SYS.REQ.SERVER.PING.OTHER _INBOX.varz 0\r\n\r\nPING\r\n")
+assert stream.readline() == b"PONG\r\n"
+stream.close()
+sock.close()
+PY
+
 python3 - "$http_port" <<'PY'
 import http.client
 import socket

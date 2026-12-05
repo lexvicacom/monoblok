@@ -7,6 +7,9 @@
 #ifndef MB_VERSION
 #define MB_VERSION "0.0.0"
 #endif
+#ifndef MB_GIT_COMMIT
+#define MB_GIT_COMMIT "unknown"
+#endif
 #ifndef MB_BUILD_INFO
 #define MB_BUILD_INFO "unknown"
 #endif
@@ -404,6 +407,8 @@ bool mb_write_info(mb_buf *out, const mb_info *info) {
            append_json_string(out, info->server_id) &&
            APPEND_LIT(out, ",\"version\":") &&
            append_json_string(out, MB_VERSION) &&
+           APPEND_LIT(out, ",\"git_commit\":") &&
+           append_json_string(out, MB_GIT_COMMIT) &&
            APPEND_LIT(out, ",\"proto\":1,\"headers\":false,\"max_payload\":1048576") &&
            (info->auth_required ? APPEND_LIT(out, ",\"auth_required\":true") : true) &&
            (info->tls_required ? APPEND_LIT(out, ",\"tls_required\":true") : true) &&

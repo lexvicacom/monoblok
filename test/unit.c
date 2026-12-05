@@ -677,6 +677,8 @@ static void test_router_closes_before_pending_append(void) {
     CHECK(mb_router_publish(&router, lit("foo"), lit("hi")));
     CHECK(conn.closed);
     CHECK(probe.closes == 1);
+    CHECK(router.slow_consumers == 1);
+    CHECK(router.out_msgs == 0 && router.out_bytes == 0);
     mb_buf_free(&conn.out);
     mb_router_free(&router);
 }
