@@ -683,6 +683,10 @@ typedef struct jsStreamConfig {
         /// Requires nats-server v2.14.0 or later.
         bool                    AllowMsgSchedules;
 
+        /// @brief Allow batch publishing of messages into the stream.
+        /// Requires nats-server v2.14.0 or later.
+        bool                   AllowBatched;
+
 } jsStreamConfig;
 
 /**
@@ -1082,6 +1086,20 @@ typedef struct jsSubOptions
          * messages. There are no redeliveries and no acks.
          * Flow control and heartbeats are required and set by default, but
          * the heartbeats value can be overridden in the consumer configuration.
+         *
+         * The library recreates the consumer when it detects that messages
+         * were missed, that heartbeats are missed, or after a reconnect.
+         * The new consumer resumes after the last message received by the
+         * subscription. If no message was received yet, it is created with
+         * the deliver policy, start sequence or start time of the consumer
+         * configuration, which for instance means that with #js_DeliverNew
+         * messages stored before the consumer is recreated are not received.
+         *
+         * If jsConsumerConfig.Name is set, it is the name of the first consumer.
+         * When recreated, the consumer is named `<Name>_<n>`, where `n` is
+         * incremented each time. If permissions restrict which consumers can
+         * be created, they need to allow these names too. The name of the
+         * current consumer can be found with #natsSubscription_GetConsumerInfo.
          */
         bool                    Ordered;        ///< If true, this will be an ordered consumer.
 
@@ -1183,6 +1201,20 @@ typedef struct jsConsumerPauseResponse
         int64_t         PauseUntil;     ///< UTC time expressed as number of nanoseconds since epoch.
         int64_t         PauseRemaining; ///< Remaining time in nanoseconds.
 } jsConsumerPauseResponse;
+
+/**
+ * Response returned by js_ResetConsumer.
+ *
+ * \note: Consumer will be destroyed by jsConsumerResetResponse_Destroy. It should not be freed by the user.
+ *
+ * @see js_ResetConsumer
+ */
+typedef struct jsConsumerResetResponse
+{
+        jsConsumerInfo  *Consumer;      ///< Consumer info after the reset.
+        uint64_t        ResetSeq;       ///< Stream sequence the consumer was reset to.
+
+} jsConsumerResetResponse;
 
 /**
  * Reports on API calls to JetStream for this account.
@@ -1583,7 +1615,18 @@ typedef struct kvConfig
         jsStreamSource  **Sources;
         int             SourcesLen;
 
+        // When > 0 (nanoseconds), enables per-message TTL on the bucket's
+        // backing stream and auto-expires the
+        // delete/purge tombstone markers after this duration. Required for
+        // kvStore_CreateWithTTL() to take effect. Requires nats-server v2.11+.
+        int64_t         LimitMarkerTTL;
+
 } kvConfig;
+
+#ifndef BUILD_IN_DOXYGEN
+// Forward declaration
+typedef void (*kvWatchCb)(kvWatcher *w, kvEntry *e, natsStatus s, void *closure);
+#endif
 
 /**
  * KeyValue watcher options object.
@@ -1649,6 +1692,21 @@ typedef struct kvWatchOptions
          */
         uint64_t        ResumeFromRevision;
 
+        /** \brief This callback is invoked when an entry is available.
+         *
+         * If this is set, the watcher becomes asynchronous, that is, the user
+         * cannot call #kvWatcher_Next, instead the callback will automatically
+         * be invoked when an entry is available.
+         */
+        kvWatchCb       Callback;
+
+        /** \brief An optional pointer to user provided data to be passed to the #Callback.
+         *
+         * If this is non `NULL`, it will be passed to the `Callback` on each
+         * callback invocation.
+         */
+        void*           Closure;
+
 } kvWatchOptions;
 
 /**
@@ -1670,6 +1728,14 @@ typedef struct kvPurgeOptions
         // markers regardless of their age.
         // The value is expressed as a time in nanoseconds.
         int64_t         DeleteMarkersOlderThan;
+
+        // When > 0, the purge marker
+        // written by kvStore_Purge() is published with this per-message TTL (in
+        // milliseconds), so the server auto-expires the purge tombstone after the
+        // duration. Requires the bucket created with kvConfig.LimitMarkerTTL > 0 and
+        // nats-server v2.11+. Ignored by kvStore_Delete() (delete markers use the
+        // bucket-level LimitMarkerTTL).
+        int64_t         TTL;
 
 } kvPurgeOptions;
 
@@ -2201,6 +2267,43 @@ typedef struct __stanSubOptions     stanSubOptions;
 typedef void (*natsMsgHandler)(
         natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure);
 
+/** \brief Callback invoked with the entry of an asynchronous get.
+ *
+ * This is the callback that one provides to #kvStore_GetAsync(). It is invoked
+ * exactly once, either with the entry that was retrieved, or with the reason
+ * why the get did not succeed.
+ *
+ * \note If the key does not exist, or if it has been deleted or purged, the
+ * callback is invoked with a `NULL` entry and the #NATS_NOT_FOUND status,
+ * the same way that #kvStore_Get() reports it.
+ *
+ * \note If the JetStream context that the #kvStore was created from is
+ * destroyed while the get is still pending, the callback is invoked with a
+ * `NULL` entry and the #NATS_ILLEGAL_STATE status, from the thread calling
+ * #jsCtx_Destroy, before that call returns.
+ *
+ * \warning The user is responsible for calling #kvEntry_Destroy when no longer needed.
+ *
+ * \warning The callback is invoked from a library thread (or from the thread
+ * destroying the JetStream context, see above), possibly before
+ * #kvStore_GetAsync() returns. Callbacks are not guaranteed to be serialized:
+ * two of them may run concurrently, and no ordering between gets should be
+ * assumed, so the `closure` object (if non `NULL`) must be thread-safe.
+ *
+ * \warning The callback should not block, as it delays the delivery of the
+ * context's other replies. See #kvStore_GetAsync() for handing the entry off
+ * to an application thread.
+ *
+ * @see kvStore_GetAsync()
+ *
+ * @param kv the #kvStore that the entry was retrieved from.
+ * @param e the #kvEntry, `NULL` if the get did not succeed.
+ * @param s a #natsStatus that indicates if the get was successful.
+ * @param closure the pointer to some user provided data, possibly `NULL`.
+ */
+typedef void (*kvGetCb)(
+        kvStore *kv, kvEntry *e, natsStatus s, void *closure);
+
 /** \brief Callback used to notify the user of asynchronous connection events.
  *
  * This callback is used for asynchronous events such as disconnected
@@ -2542,6 +2645,32 @@ typedef void (*jsPubAckHandler)(jsCtx *js, natsMsg *msg, jsPubAck *pa, jsPubAckE
  * @param closure user-defined object, possibly `NULL`.
  */
 typedef void (*natsThreadStartedHandler)(void *closure);
+
+/** \brief Callback invoked for each entry of a watcher.
+ *
+ * If the watcher is created with #kvWatchOptions.Callback, then the provided
+ * callback (and #kvWatchOptions.Closure, which can be `NULL`) will be invoked
+ * when an entry is available.
+ *
+ * \note An entry can be NULL the same way that when returned from
+ * #kvWatcher_Next to indicate the end if the initialization of the watcher.
+ * Also, the provided status may be other than #NATS_OK to indicate an issue
+ * deserializing the entry.
+ *
+ * \note If the watcher is stopped in the callback no other entry will be
+ * presented. If the watcher is called in a different thread, no error
+ * status is posted to the callback, entries are simply not dispatched.
+ *
+ * \warning The user is responsible for calling #kvEntry_Destroy when no longer needed.
+ *
+ * @param w the #kvWatcher
+ * @param e the #kvEntry, possibly `NULL` to indicate that the watcher
+ * initialization is done.
+ * @param s a #natsStatus that indicates if there was an error creating the entry.
+ * @param closure the pointer to some user provided data (#kvWatchOptions.Closure),
+ * possibly `NULL`.
+ */
+typedef void (*kvWatchCb)(kvWatcher *w, kvEntry *e, natsStatus s, void *closure);
 #endif
 
 #if defined(NATS_HAS_STREAMING)
@@ -3171,7 +3300,21 @@ natsOptions_SetName(natsOptions *opts, const char *name);
  *
  * Indicates to the server if the client wants a secure (SSL/TLS) connection.
  *
- * The default is `false`.
+ * The default is `false`. However, the secure mode is enabled, and TLS is
+ * then required for every server, when any of these is configured, unless
+ * this function was called explicitly:
+ * - a `tls://` URL (#natsOptions_SetURL, #natsOptions_SetServers),
+ * - trusted CA certificates, a client certificate chain, ciphers or cipher
+ *   suites, an expected hostname, skipping server verification, or a
+ *   verification callback.
+ *
+ * Calling this function with `false` is the explicit opt-out: those settings
+ * then no longer require TLS by themselves. A server whose URL has the
+ * `tls://` scheme, or that requires TLS, is still connected to with TLS.
+ *
+ * \note Calling this function with `false` releases the SSL context, which
+ * discards the TLS settings configured so far (for instance trusted CA
+ * certificates). Configure them after this call.
  *
  * \warning Once this option is set and if this #natsOptions object is passed
  * to any #natsConnection_Connect call, and connections are still active,
@@ -3260,6 +3403,9 @@ natsOptions_AllowConcurrentTLSHandshakes(natsOptions *opts);
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param fileName the file containing the CA certificates.
  *
@@ -3277,6 +3423,9 @@ natsOptions_LoadCATrustedCertificates(natsOptions *opts, const char *fileName);
  * You can get extra information by calling #nats_GetLastError.
  *
  * \warning See warning in #natsOptions_SetSecure.
+ *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
  *
  * @param opts the pointer to the #natsOptions object.
  * @param path the path containing the CA certificates.
@@ -3309,6 +3458,9 @@ natsOptions_LoadCATrustedCertificatesPath(natsOptions *opts, const char *path);
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param certificates the string containing the concatenated CA certificates.
  */
@@ -3326,6 +3478,9 @@ natsOptions_SetCATrustedCertificates(natsOptions *opts, const char *certificates
  * See #natsOptions_LoadCATrustedCertificates regarding error reports.
  *
  * \warning See warning in #natsOptions_SetSecure.
+ *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
  *
  * @param opts the pointer to the #natsOptions object.
  * @param certsFileName the file containing the client certificates.
@@ -3347,6 +3502,9 @@ natsOptions_LoadCertificatesChain(natsOptions *opts,
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param certsFileName the file containing the client certificates.
  * @param keyFileName the file containing the client private key.
@@ -3364,6 +3522,9 @@ natsOptions_LoadCertificatesChainDynamic(natsOptions *opts,
  * @see natsOptions_LoadCertificatesChain
  *
  * \warning See warning in #natsOptions_SetSecure.
+ *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
  *
  * @param opts the pointer to the #natsOptions object.
  * @param cert the memory location containing the client certificates.
@@ -3388,6 +3549,9 @@ natsOptions_SetCertificatesChain(natsOptions *opts,
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param ciphers the ciphers suite.
  */
@@ -3406,6 +3570,9 @@ natsOptions_SetCiphers(natsOptions *opts, const char *ciphers);
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Setting this option makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param ciphers the ciphers suite.
  */
@@ -3419,6 +3586,9 @@ natsOptions_SetCipherSuites(natsOptions *opts, const char *ciphers);
  * is created, not at the time of this call.
  *
  * \warning See warning in #natsOptions_SetSecure.
+ *
+ * \note Setting a hostname makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
  *
  * @param opts the pointer to the #natsOptions object.
  * @param hostname the expected server certificate hostname.
@@ -3437,6 +3607,9 @@ natsOptions_SetExpectedHostname(natsOptions *opts, const char *hostname);
  *
  * \warning See warning in #natsOptions_SetSecure.
  *
+ * \note Passing `true` makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
+ *
  * @param opts the pointer to the #natsOptions object.
  * @param skip set it to <c>true</c> to disable - or skip - server certificate verification.
  */
@@ -3451,6 +3624,9 @@ natsOptions_SkipServerVerification(natsOptions *opts, bool skip);
  * #natsOptions_SkipServerVerification.
  *
  * \warning See warning in #natsOptions_SetSecure.
+ *
+ * \note Setting a callback makes TLS required (it enables the secure mode),
+ * unless #natsOptions_SetSecure was called explicitly. See #natsOptions_SetSecure.
  *
  * @param opts the pointer to the #natsOptions object.
  * @param callback the custom SSL verification handler to invoke.
@@ -3550,6 +3726,41 @@ natsOptions_SetIOBufSize(natsOptions *opts, int ioBufSize);
  */
 NATS_EXTERN natsStatus
 natsOptions_SetAllowReconnect(natsOptions *opts, bool allow);
+
+/** \brief Controls whether a generic server protocol error triggers a reconnect
+ *  instead of permanently closing the connection.
+ *
+ * When a `NATS Server` sends a generic `-ERR` on an established connection —
+ * for example `'Maximum Connections Exceeded'` when the server's connection
+ * limit is briefly hit — the default behaviour is to call the closed callback
+ * and stop all reconnect attempts, regardless of
+ * #natsOptions_SetAllowReconnect() or #natsOptions_SetMaxReconnect() settings.
+ *
+ * Setting this option to `true` changes that behaviour: the library treats
+ * such errors the same as a dropped connection and routes them through the
+ * normal reconnect path. The disconnected callback fires and the library
+ * attempts to reconnect according to the configured reconnect settings (see
+ * #natsOptions_SetMaxReconnect() and #natsOptions_SetReconnectWait()). With
+ * `maxReconnect` set to `-1` (unlimited retries) this means the client will
+ * keep retrying indefinitely until the server becomes reachable again.
+ *
+ * \note This option only affects generic `-ERR` messages that are not
+ * otherwise handled. `'Stale Connection'` already triggers a reconnect
+ * unconditionally; authorization errors and permissions violations cause
+ * an immediate close regardless of this setting.
+ *
+ * \note The default is `false`, preserving the original behaviour so that
+ * existing users are unaffected.
+ *
+ * @param opts the pointer to the #natsOptions object.
+ * @param reconnect `true` to reconnect on generic protocol errors,
+ * `false` (default) to permanently close the connection.
+ *
+ * @see natsOptions_SetAllowReconnect()
+ * @see natsOptions_SetMaxReconnect()
+ */
+NATS_EXTERN natsStatus
+natsOptions_SetReconnectOnProtocolError(natsOptions *opts, bool reconnect);
 
 /** \brief Sets the maximum number of reconnect attempts.
  *
@@ -3912,7 +4123,11 @@ natsOptions_IPResolutionOrder(natsOptions *opts, int order);
  *
  * The alternative would be to call #natsConnection_Flush(),
  * but this call requires a round-trip with the server, which is less
- * efficient than using this option.
+ * efficient than using this option. Setting the flusher wait to `0`
+ * (see #natsOptions_SetFlusherWaitMicros()) avoids the round-trip too,
+ * but the data is still handed to the flusher thread, so each publish
+ * costs a thread wake-up before it reaches the socket. With this option
+ * the publishing thread writes the data itself.
  *
  * Note that the Request() call already automatically sends the request
  * as fast as possible, there is no need to set an option for that.
@@ -3923,6 +4138,55 @@ natsOptions_IPResolutionOrder(natsOptions *opts, int order);
  */
 NATS_EXTERN natsStatus
 natsOptions_SetSendAsap(natsOptions *opts, bool sendAsap);
+
+/** \brief Sets the maximum time the flusher thread waits to accumulate data.
+ *
+ * When data is published, the library buffers it and signals a flusher
+ * thread that writes it to the socket. When writes are frequent, the
+ * flusher waits a little before flushing so that more data can be
+ * accumulated and sent in fewer system calls, improving throughput of
+ * small messages at the expense of latency.
+ *
+ * This option controls the maximum duration of that wait, expressed
+ * in **microseconds** (unlike other time-based options, which are
+ * expressed in milliseconds). The default is 1000 (1 millisecond).
+ *
+ * The wait only applies when the connection is busy: writes continue to
+ * come in after the flusher is signaled, and a
+ * flush occurred within the last `flusherWaitUs` microseconds. A lone
+ * pending write is always flushed right away, so sparse traffic and a
+ * single synchronous request/reply loop do not pay the
+ * accumulation delay.
+ *
+ * Setting this option to `0` makes the flusher flush as soon as it is
+ * signaled, regardless of activity, which minimizes latency in all
+ * cases, but can significantly reduce the maximum throughput of small
+ * messages published from a tight loop (more system calls, each writing
+ * less data). The default adaptive behavior provides the same latency
+ * benefit for sparse and request/reply style traffic without that
+ * throughput cost, so `0` is rarely needed.
+ *
+ * \note This option has no effect if #natsOptions_SetSendAsap is set to
+ * `true`, since in that case the flusher thread is not used.
+ *
+ * \note The value that yields the highest throughput depends on the
+ * machine, the message size and the publishing pattern - in our
+ * benchmarks the best value moved between 250 and 1000 microseconds
+ * across different hosts. Applications that need both maximum throughput
+ * and minimal latency should benchmark their own workload rather
+ * than assume the default is optimal.
+ *
+ * \warning On Windows, waits have millisecond granularity: positive values
+ * are rounded up to the nearest millisecond, so any value between `1` and
+ * `1000` behaves like `1000` - tuning below 1 millisecond has no effect on
+ * Windows. A value of `0` fully applies on all platforms.
+ *
+ * @param opts the pointer to the #natsOptions object.
+ * @param flusherWaitUs the maximum accumulation wait, in microseconds.
+ * Must be `>= 0`.
+ */
+NATS_EXTERN natsStatus
+natsOptions_SetFlusherWaitMicros(natsOptions *opts, int64_t flusherWaitUs);
 
 /** \brief Switches the use of old style requests.
  *
@@ -4902,6 +5166,22 @@ natsMsg_GetSubject(const natsMsg *msg);
 NATS_EXTERN const char*
 natsMsg_GetReply(const natsMsg *msg);
 
+/** \brief Sets the message payload.
+ *
+ * Users can use this function to set the data of a message after it has
+ * been created with #natsMsg_Create.
+ *
+ * \warning The data is not copied and must remain valid and not mutated
+ * while the message has a reference to it. The user owns the data and it
+ * will not be freed when #natsMsg_Destroy is called.
+ *
+ * @param msg the pointer to the #natsMsg object.
+ * @param data the pointer to the data.
+ * @param len the length of the data that this message references.
+ */
+NATS_EXTERN natsStatus
+natsMsg_SetData(natsMsg *msg, const void *data, int len);
+
 /** \brief Returns the message payload.
  *
  * Returns the message payload, possibly `NULL`.
@@ -4912,8 +5192,13 @@ natsMsg_GetReply(const natsMsg *msg);
  * allows you to call #natsMsg_GetData() without having to copy the returned
  * data to a buffer to add the `NULL` byte at the end.
  *
- * \warning The string belongs to the message and must not be freed.
- * Copy it if needed.
+ * \warning Unless the payload was set using #natsMsg_SetData, the string belongs
+ * to the message and must not be freed. Copy it if needed.
+ *
+ * \note Returns `NULL` if the message is `NULL` or has no payload (created with
+ * `dataLen == 0`).
+ *
+ * @see natsMsg_SetData
  *
  * @param msg the pointer to the #natsMsg object.
  */
@@ -5069,6 +5354,17 @@ natsMsgHeader_Keys(natsMsg *msg, const char* **keys, int *count);
  */
 NATS_EXTERN natsStatus
 natsMsgHeader_Delete(natsMsg *msg, const char *key);
+
+/** \brief Returns the encoded length of the message headers.
+ *
+ * Returns the encoded length of the message headers.
+ *
+ * \note Returns 0 if the message is `NULL` or no headers are set.
+ *
+ * @param msg the pointer to the #natsMsg object.
+ */
+NATS_EXTERN int
+natsMsgHeader_EncodedLength(const natsMsg *msg);
 
 /** \brief Indicates if this message is a "no responders" message from the server.
  *
@@ -5436,6 +5732,22 @@ natsConnection_GetConnectedUrl(natsConnection *nc, char *buffer, size_t bufferSi
 NATS_EXTERN natsStatus
 natsConnection_GetConnectedServerId(natsConnection *nc, char *buffer, size_t bufferSize);
 
+/** \brief Gets the server name.
+ *
+ * Copies in the given buffer, the connected server's name, as reported by
+ * the server in the `INFO` protocol (the `server_name` field). If the buffer
+ * is too small, an error is returned.
+ *
+ * \note Servers prior to v2.0.0 do not report a name. In this case, the
+ * buffer is set to the empty string and #NATS_OK is returned.
+ *
+ * @param nc the pointer to the #natsConnection object.
+ * @param buffer the buffer in which the server name is copied.
+ * @param bufferSize the size of the buffer.
+ */
+NATS_EXTERN natsStatus
+natsConnection_GetConnectedServerName(natsConnection *nc, char *buffer, size_t bufferSize);
+
 /** \brief Returns the list of server URLs known to this connection.
  *
  * Returns the list of known servers, including additional servers
@@ -5613,10 +5925,11 @@ natsConnection_Sign(natsConnection *nc,
  * return the #NATS_NO_SERVER_SUPPORT error.
  *
  * @see natsConnection_GetLocalIPAndPort to get the local IP and port instead.
+ * @see natsConnection_GetRemoteIPAndPort to get the remote (server) IP and port instead.
  *
  * @param nc the pointer to the #natsConnection object.
  * @param ip the memory location where to store the client's IP string.
- * The user is responsible from freeing this memory.
+ * The user is responsible for freeing this memory.
  */
 NATS_EXTERN natsStatus
 natsConnection_GetClientIP(natsConnection *nc, char **ip);
@@ -5668,19 +5981,48 @@ natsConnection_HasHeaderSupport(natsConnection *nc);
  * \note The user is responsible for freeing the memory allocated
  * for the returned IP string.
  *
+ * @see natsConnection_GetRemoteIPAndPort to get the remote IP and port instead.
+ *
  * @param nc the pointer of the #natsConnection object.
  * @param ip the memory location where to store the local IP string.
- * The user is responsible from freeing this memory.
+ * The user is responsible for freeing this memory.
  * @param port the memory location where to store the local port.
  *
  * @return #NATS_OK on success.
  * @return #NATS_CONNECTION_DISCONNECTED if disconnected.
- * @return #NATS_CONNECTION_CLOSED is connection is closed.
+ * @return #NATS_CONNECTION_CLOSED if connection is closed.
  * @return #NATS_SYS_ERROR if a system error getting the IP and port occurred.
  * @return #NATS_NO_MEMORY if the library was unable to allocate memory for the returned IP string.
  */
 NATS_EXTERN natsStatus
 natsConnection_GetLocalIPAndPort(natsConnection *nc, char **ip, int *port);
+
+/** \brief Returns the connection remote IP and port.
+ *
+ * Returns the IP and port of the server this connection is currently
+ * connected to, as seen from the connection's socket.
+ *
+ * \note If the connection goes through a proxy (see #natsOptions_SetProxyConnHandler),
+ * the returned IP and port are the proxy's, not the NATS server's.
+ *
+ * \note The user is responsible for freeing the memory allocated
+ * for the returned IP string.
+ *
+ * @see natsConnection_GetLocalIPAndPort to get the local IP and port instead.
+ *
+ * @param nc the pointer of the #natsConnection object.
+ * @param ip the memory location where to store the remote IP string.
+ * The user is responsible for freeing this memory.
+ * @param port the memory location where to store the remote port.
+ *
+ * @return #NATS_OK on success.
+ * @return #NATS_CONNECTION_DISCONNECTED if disconnected.
+ * @return #NATS_CONNECTION_CLOSED if connection is closed.
+ * @return #NATS_SYS_ERROR if a system error getting the IP and port occurred.
+ * @return #NATS_NO_MEMORY if the library was unable to allocate memory for the returned IP string.
+ */
+NATS_EXTERN natsStatus
+natsConnection_GetRemoteIPAndPort(natsConnection *nc, char **ip, int *port);
 
 /** \brief Closes the connection.
  *
@@ -6908,6 +7250,13 @@ natsConnection_JetStream(jsCtx **js, natsConnection *nc, jsOptions *opts);
  *
  * Releases memory used by the context object.
  *
+ * \note Pending asynchronous requests (currently, the gets started with
+ * #kvStore_GetAsync()) have their callback invoked with #NATS_ILLEGAL_STATE
+ * from within this call, on the calling thread. Messages published with
+ * #js_PublishAsync() and still waiting for their acknowledgment are simply
+ * discarded, without invoking the error handler. This call does not wait for
+ * a callback already in progress on a library thread to return.
+ *
  * @param js the pointer to the #jsCtx object to destroy.
  */
 NATS_EXTERN void
@@ -7345,6 +7694,34 @@ js_GetConsumerInfo(jsConsumerInfo **ci, jsCtx *js,
 NATS_EXTERN natsStatus
 js_DeleteConsumer(jsCtx *js, const char *stream, const char *consumer,
                       jsOptions *opts, jsErrCode *errCode);
+
+/** \brief Resets the consumer's delivery state.
+ *
+ * Resets the consumer's delivery state without deleting and recreating it.
+ * Requires nats-server v2.14.0 or later.
+ *
+ * @param new_crr if not NULL, will receive the response of the operation.
+ * @param js the pointer to the #jsCtx context.
+ * @param stream the name of the stream.
+ * @param consumer the name of the consumer.
+ * @param seq stream sequence to reset to. Zero (the default) resets the consumer to its current ack floor.
+ * @param opts the pointer to the #jsOptions object, possibly `NULL`.
+ * @param errCode the location where to store the JetStream specific error code, or `NULL`
+ * if not needed.
+ */
+NATS_EXTERN natsStatus
+js_ResetConsumer(jsConsumerResetResponse **new_crr, jsCtx *js,
+                 const char *stream, const char *consumer,
+                 uint64_t seq, jsOptions *opts, jsErrCode *errCode);
+
+/** \brief Destroys the ResetConsumer response object.
+ *
+ * Releases memory allocated for this object.
+ *
+ * @param crr the pointer to the #jsConsumerResetResponse object.
+ */
+NATS_EXTERN void
+jsConsumerResetResponse_Destroy(jsConsumerResetResponse *crr);
 
 /** \brief Pauses a consumer.
  *
@@ -8335,6 +8712,62 @@ kvEntry_Destroy(kvEntry *e);
 NATS_EXTERN natsStatus
 kvStore_Get(kvEntry **new_entry, kvStore *kv, const char *key);
 
+/** \brief Asynchronously returns the latest entry for the key.
+ *
+ * Starts the retrieval of the latest entry for the given key and returns
+ * immediately, without waiting for the server's response. The provided
+ * callback is invoked when the entry (or the reason why it could not be
+ * retrieved) is available.
+ *
+ * \note The callback is invoked exactly once, and only if this call returns
+ * #NATS_OK. See #kvGetCb for the statuses it can receive, and for the threads
+ * it runs on (a library thread, possibly before this call returns).
+ *
+ * To process the entry from an application thread instead, the callback can
+ * simply hand it over, for instance:
+ *
+ * \code{.unparsed}
+ * // One object per get, so that a failed get (NULL entry) can still be
+ * // tied to its key.
+ * typedef struct
+ * {
+ *     const char  *key;
+ *     kvEntry     *entry;
+ *     natsStatus  status;
+ *
+ * } getResult;
+ *
+ * static myWorkQueue q; // thread-safe FIFO of getResult
+ *
+ * static void
+ * getCompleted(kvStore *kv, kvEntry *e, natsStatus s, void *closure)
+ * {
+ *     getResult *r = (getResult*) closure;
+ *
+ *     // The entry (NULL if s != NATS_OK) is now owned by the application,
+ *     // which must eventually call kvEntry_Destroy.
+ *     r->entry  = e;
+ *     r->status = s;
+ *     myWorkQueue_Push(&q, r);
+ * }
+ *
+ * // ...
+ * r->key = "key";
+ * s = kvStore_GetAsync(kv, r->key, getCompleted, (void*) r);
+ * \endcode
+ *
+ * A complete program along these lines is in `examples/kv-get-async.c`.
+ *
+ * @see kvGetCb
+ *
+ * @param kv the pointer to the #kvStore object.
+ * @param key the name of the key.
+ * @param cb the callback function to invoke when the entry is retrieved.
+ * @param cbClosure a pointer to an user defined object (can be `NULL`).
+ */
+NATS_EXTERN natsStatus
+kvStore_GetAsync(kvStore *kv, const char *key, kvGetCb cb, void *cbClosure);
+
 /** \brief Returns the entry at the specific revision for the key.
  *
  * Returns the entry at the specific revision for the key, or #NATS_NOT_FOUND if there is no
@@ -8408,6 +8841,33 @@ kvStore_Create(uint64_t *rev, kvStore *kv, const char *key, const void *data, in
 NATS_EXTERN natsStatus
 kvStore_CreateString(uint64_t *rev, kvStore *kv, const char *key, const char *data);
 
+/** \brief Create-if-absent with a per-key TTL.
+ *
+ * Like #kvStore_Create, but the new value is published with a per-message TTL so the
+ * server expires this key after `ttl` milliseconds. Re-creating over an existing
+ * delete/purge/MaxAge marker succeeds and keeps the TTL (the marker-aware create path
+ * is reused). Requires the bucket to have been created with `kvConfig.LimitMarkerTTL > 0`
+ * and nats-server v2.11+; otherwise the server rejects the TTL (JSMessageTTLDisabledErr).
+ * The server requires the TTL to be at least 1 second (1000 ms); a smaller value is
+ * rejected with JSMessageTTLInvalidErr.
+ *
+ * @param rev the location where to store the revision of this value, or `NULL`.
+ * @param kv the pointer to the #kvStore object.
+ * @param key the name of the key.
+ * @param data the pointer to the data in memory.
+ * @param len the number of bytes to copy from the data's memory location.
+ * @param ttl per-key time-to-live in milliseconds (`<= 0` means no TTL — same as #kvStore_Create).
+ */
+NATS_EXTERN natsStatus
+kvStore_CreateWithTTL(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len, int64_t ttl);
+
+/** \brief String variant of #kvStore_CreateWithTTL.
+ *
+ * \note Equivalent of calling #kvStore_CreateWithTTL with `(int) strlen(data)`.
+ */
+NATS_EXTERN natsStatus
+kvStore_CreateStringWithTTL(uint64_t *rev, kvStore *kv, const char *key, const char *data, int64_t ttl);
+
 /** \brief Updates the value for the key into the store if and only if the latest revision matches.
  *
  * Updates the value for the key into the store if and only if the latest revision matches.
@@ -8438,6 +8898,33 @@ kvStore_Update(uint64_t *rev, kvStore *kv, const char *key, const void *data, in
  */
 NATS_EXTERN natsStatus
 kvStore_UpdateString(uint64_t *rev, kvStore *kv, const char *key, const char *data, uint64_t last);
+
+/** \brief Updates a key with a per-key TTL if and only if the latest revision matches.
+ *
+ * Like #kvStore_Update, but the new value is published with a per-message TTL so the
+ * server expires this key after `ttl` milliseconds. The TTL is set on the same CAS
+ * publish, so a plain update can adopt a TTL atomically. Requires the bucket to have
+ * been created with `kvConfig.LimitMarkerTTL > 0` and nats-server v2.11+; otherwise the
+ * server rejects the TTL (JSMessageTTLDisabledErr). The server requires the TTL to be at
+ * least 1 second (1000 ms); a smaller value is rejected with JSMessageTTLInvalidErr.
+ *
+ * @param rev the location where to store the revision of this value, or `NULL`.
+ * @param kv the pointer to the #kvStore object.
+ * @param key the name of the key.
+ * @param data the pointer to the data in memory.
+ * @param len the number of bytes to copy from the data's memory location.
+ * @param last the expected latest revision prior to the update.
+ * @param ttl per-key time-to-live in milliseconds (`<= 0` means no TTL — same as #kvStore_Update).
+ */
+NATS_EXTERN natsStatus
+kvStore_UpdateWithTTL(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len, uint64_t last, int64_t ttl);
+
+/** \brief String variant of #kvStore_UpdateWithTTL.
+ *
+ * \note Equivalent of calling #kvStore_UpdateWithTTL with `(int) strlen(data)`.
+ */
+NATS_EXTERN natsStatus
+kvStore_UpdateStringWithTTL(uint64_t *rev, kvStore *kv, const char *key, const char *data, uint64_t last, int64_t ttl);
 
 /** \brief Deletes a key by placing a delete marker and leaving all revisions.
  *

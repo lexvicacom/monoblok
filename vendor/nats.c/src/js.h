@@ -45,6 +45,7 @@ extern const int64_t    jsDefaultRequestWait;
 #define jsNatsBatchIdHdr               "Nats-Batch-Id"
 #define jsNatsBatchSequenceHdr         "Nats-Batch-Sequence"
 #define jsNatsBatchCommit              "Nats-Batch-Commit"
+#define jsNatsMarkerReasonHdr          "Nats-Marker-Reason"
 #define jsNatsScheduleHdr              "Nats-Schedule"
 #define jsNatsScheduleTargetHdr        "Nats-Schedule-Target"
 #define jsNatsScheduleSourceHdr        "Nats-Schedule-Source"
@@ -120,6 +121,10 @@ extern const int64_t    jsDefaultRequestWait;
 #define jsPriorityPolicyPrioritizedStr  "prioritized"
 #define jsPriorityPolicyOverflowStr     "overflow"
 
+#define jsAgeReasonStr                  "MaxAge"
+#define jsPurgeReasonStr                "Purge"
+#define jsRemoveReasonStr               "Remove"
+
 #define jsAckPrefix         "$JS.ACK."
 #define jsAckPrefixLen      (8)
 
@@ -167,6 +172,9 @@ extern const int64_t    jsDefaultRequestWait;
 
 // jsApiDeleteConsumerT is used to delete consumers.
 #define jsApiConsumerDeleteT "%.*s.CONSUMER.DELETE.%s.%s"
+
+// jsApiConsumerResetT is used to reset a consumer.
+#define jsApiConsumerResetT "%.*s.CONSUMER.RESET.%s.%s"
 
 // jsApiConsumerUnpinT is used to unpin a consumer.
 #define jsApiConsumerUnpinT "%.*s.CONSUMER.UNPIN.%s.%s"
@@ -276,6 +284,9 @@ js_cleanStreamState(jsStreamState *state);
 natsStatus
 js_checkConsName(const char *cons, bool isDurable);
 
+const char*
+js_ackMetaData(const char *reply);
+
 natsStatus
 js_getMetaData(const char *reply,
     char **domain,
@@ -295,7 +306,7 @@ void
 js_release(jsCtx *js);
 
 natsStatus
-js_directGetMsgToJSMsg(const char *stream, natsMsg *msg);
+js_directGetMsgToJSMsg(natsMsg *msg);
 
 natsStatus
 js_cloneConsumerConfig(jsConsumerConfig *org, jsConsumerConfig **clone);
@@ -320,3 +331,84 @@ js_submitRespDrainMsg(jsCtx *js);
 
 void
 js_initRespDrain(jsCtx *js);
+
+// Sends a request on `subj` and returns without waiting for the response.
+// When the response is received, or the request has failed (`timeout` has
+// elapsed, no responder, etc.), `cb` is invoked from a library thread
+// (possibly before this call returns), so it must not block. That is
+// normally the thread dispatching the context's asynchronous replies, but
+// a timed-out request may be completed from the timer thread instead (when
+// the context uses its own reply subscription and that subscription has
+// been closed, say because the connection was closed or drained), and
+// jsCtx_Destroy() completes the requests still pending from the calling
+// thread: callbacks are not guaranteed to be serialized, so `closure` must
+// be thread-safe.
+//
+// Note that a request timing out after the connection has been closed or
+// drained may only be completed by jsCtx_Destroy(): always when the context
+// uses the connection's reply muxer (jsOptions.PublishAsync.MuxReplies),
+// since its replies are no longer dispatched, and with the context's own
+// reply subscription if the timeout is detected just before that
+// subscription is closed (the timeout message is then discarded along with
+// the subscription's queue).
+//
+// If `timeout` is 0 or less, jsDefaultRequestWait is used.
+//
+// If this function returns anything but NATS_OK, `cb` will not be invoked.
+// Otherwise, it is guaranteed to be invoked exactly once. Note that if the
+// context is destroyed while requests are still pending, their callback is
+// invoked with the NATS_ILLEGAL_STATE status.
+natsStatus
+js_requestAsync(jsCtx *js, const char *subj, const void *data, int dataLen,
+                int64_t timeout, js_asyncReqCb cb, void *closure);
+
+// Callback invoked when the response to an asynchronous "get message" request
+// is available, or when the request has failed (no responder, timeout, etc..).
+//
+// On success, `msg` is a JetStream message ready to be presented to the user
+// and the callback takes ownership of it. Otherwise, `msg` is NULL and `s`
+// (possibly with `jerr`) indicates the reason of the failure.
+//
+// The callback is invoked from a library thread (see js_requestAsync), so it
+// must not block.
+typedef void (*js_getMsgCb)(natsMsg *msg, natsStatus s, jsErrCode jerr, void *closure);
+
+// Parameters of a stream "get message" request, for both the JS API get
+// ($JS.API.STREAM.MSG.GET.<stream>) and the direct get
+// ($JS.API.DIRECT.GET.<stream>).
+//
+// A JS API get takes exactly one of `seq` and `lastBySubject`, and no
+// `nextBySubject` (NATS_INVALID_ARG otherwise). For a direct get, the
+// selectors are not validated: if `lastBySubject` is set, it is the only
+// one sent (`seq` and `nextBySubject` are ignored), otherwise both `seq`
+// and `nextBySubject` are sent as given and left to the server to validate
+// (see js_DirectGetMsg()).
+typedef struct __jsStreamMsgGetReq
+{
+    bool        direct;         // use the direct get API instead of the JS API get
+    uint64_t    seq;            // get the message with this sequence...
+    const char  *lastBySubject; // ...or the last message on this subject...
+    const char  *nextBySubject; // ...or (direct get only) the first message
+                                // with a sequence >= `seq` on this subject.
+
+} jsStreamMsgGetReq;
+
+// Retrieves a message from `stream` per `req`: the common implementation of
+// js_GetMsg(), js_GetLastMsg() and js_DirectGetMsg(). If `errCode` is not
+// NULL, it is set to 0 before anything else.
+natsStatus
+js_getStreamMsg(natsMsg **msg, jsCtx *js, const char *stream, jsOptions *opts,
+                const jsStreamMsgGetReq *req, jsErrCode *errCode);
+
+// Asynchronous version of js_getStreamMsg(). The request is sent and the
+// function returns without waiting for the response, `cb` being invoked
+// when the response (or an error) is available.
+//
+// The `opts` and `req` objects (and the strings they point to) need to
+// remain valid only for the duration of the call.
+//
+// If the function returns anything but NATS_OK, the callback will not be
+// invoked. Otherwise, it is guaranteed to be invoked exactly once.
+natsStatus
+js_getStreamMsgAsync(jsCtx *js, const char *stream, jsOptions *opts,
+                     const jsStreamMsgGetReq *req, js_getMsgCb cb, void *closure);

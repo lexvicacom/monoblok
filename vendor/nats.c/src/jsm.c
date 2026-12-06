@@ -1,4 +1,4 @@
-// Copyright 2021-2025 The NATS Authors
+// Copyright 2021-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -794,6 +794,7 @@ js_unmarshalStreamConfig(nats_JSON *json, const char *fieldName, jsStreamConfig 
     IFOK(s, nats_JSONGetBool(jcfg, "allow_atomic", &(cfg->AllowAtomic)));
     IFOK(s, nats_JSONGetBool(jcfg, "allow_msg_counter", &(cfg->AllowMsgCounter)));
     IFOK(s, nats_JSONGetBool(jcfg, "allow_msg_schedules", &(cfg->AllowMsgSchedules)));
+    IFOK(s, nats_JSONGetBool(jcfg, "allow_batched", &(cfg->AllowBatched)));
 
     if (s == NATS_OK)
         *new_cfg = cfg;
@@ -917,6 +918,8 @@ js_marshalStreamConfig(natsBuffer **new_buf, jsStreamConfig *cfg)
         IFOK(s, natsBuf_Append(buf, ",\"discard_new_per_subject\":true", -1));
     if ((s == NATS_OK) && cfg->AllowAtomic)
         IFOK(s, natsBuf_Append(buf, ",\"allow_atomic\":true", -1));
+    if ((s == NATS_OK) && cfg->AllowBatched)
+        IFOK(s, natsBuf_Append(buf, ",\"allow_batched\":true", -1));
 
     IFOK(s, nats_marshalMetadata(buf, true, "metadata", &(cfg->Metadata)));
     IFOK(s, _marshalStorageCompression(cfg->Compression, buf));
@@ -1877,9 +1880,11 @@ _unmarshalStoredMsg(nats_JSON *json, natsMsg **new_msg)
     int         ddatal  = 0;
 
     s = nats_JSONGetStrPtr(json, "subject", &subject);
+    if ((s == NATS_OK) && (subject == NULL))
+        return nats_setError(NATS_ERR, "%s", "invalid stored message response: missing subject");
     IFOK(s, _decodeBytesLen(json, "hdrs", &hdrs, &hdrsl, &dhdrsl));
     IFOK(s, _decodeBytesLen(json, "data", &data, &datal, &ddatal));
-    if ((s == NATS_OK) && (subject != NULL))
+    if (s == NATS_OK)
     {
         s = natsMsg_create(&msg, subject, (int) strlen(subject),
                            NULL, 0, NULL, dhdrsl+ddatal, dhdrsl);
@@ -1895,6 +1900,8 @@ _unmarshalStoredMsg(nats_JSON *json, natsMsg **new_msg)
     }
     if (s == NATS_OK)
         *new_msg = msg;
+    else
+        natsMsg_Destroy(msg);
 
     return NATS_UPDATE_ERR_STACK(s);
 }
@@ -1928,7 +1935,7 @@ _unmarshalGetMsgResp(natsMsg **msg, natsMsg *resp, jsErrCode *errCode)
         s = nats_JSONGetObject(json, "message", &mjson);
         if ((s == NATS_OK) && (mjson == NULL))
             s = nats_setError(NATS_NOT_FOUND, "%s", "message content not found");
-        else
+        else if (s == NATS_OK)
             s = _unmarshalStoredMsg(mjson, msg);
     }
 
@@ -1937,23 +1944,18 @@ _unmarshalGetMsgResp(natsMsg **msg, natsMsg *resp, jsErrCode *errCode)
     return NATS_UPDATE_ERR_STACK(s);
 }
 
+// Builds the subject and JSON payload of a JS API get, by `req->seq` if it
+// is not 0, else by `req->lastBySubject`. The caller (_buildStreamMsgGetReq)
+// has already checked that exactly one of them is set.
 static natsStatus
-_getMsg(natsMsg **msg, jsCtx *js, const char *stream, uint64_t seq, const char *subject, jsOptions *opts, jsErrCode *errCode)
+_buildGetMsgReq(char **newSubj, natsBuffer *buf, int64_t *wait, jsCtx *js,
+                const char *stream, jsOptions *opts, const jsStreamMsgGetReq *req)
 {
     natsStatus          s = NATS_OK;
     char                *subj   = NULL;
-    natsMsg             *resp   = NULL;
     natsConnection      *nc     = NULL;
     bool                freePfx = false;
     jsOptions           o;
-    char                buffer[64];
-    natsBuffer          buf     = NATS_EMPTY_BUFFER;
-
-    if ((msg == NULL) || (js == NULL))
-        return nats_setDefaultError(NATS_INVALID_ARG);
-
-    if (nats_IsStringEmpty(stream))
-        return nats_setError(NATS_INVALID_ARG, "%s", jsErrStreamNameRequired);
 
     s = js_setOpts(&nc, &freePfx, js, opts, &o);
     if (s == NATS_OK)
@@ -1964,27 +1966,191 @@ _getMsg(natsMsg **msg, jsCtx *js, const char *stream, uint64_t seq, const char *
         if (freePfx)
             NATS_FREE((char*) o.Prefix);
     }
-    IFOK(s, natsBuf_InitWithBackend(&buf, buffer, 0, sizeof(buffer)));
-    IFOK(s, natsBuf_AppendByte(&buf, '{'));
-    if ((s == NATS_OK) && (seq > 0))
+    IFOK(s, natsBuf_AppendByte(buf, '{'));
+    if ((s == NATS_OK) && (req->seq > 0))
     {
-       s = nats_marshalULong(&buf, false, "seq", seq);
+        s = nats_marshalULong(buf, false, "seq", req->seq);
     }
     else
     {
-        IFOK(s, natsBuf_Append(&buf, "\"last_by_subj\":\"", -1));
-        IFOK(s, natsBuf_Append(&buf, subject, -1));
-        IFOK(s, natsBuf_AppendByte(&buf, '"'));
+        IFOK(s, natsBuf_Append(buf, "\"last_by_subj\":\"", -1));
+        IFOK(s, natsBuf_Append(buf, req->lastBySubject, -1));
+        IFOK(s, natsBuf_AppendByte(buf, '"'));
     }
-    IFOK(s, natsBuf_AppendByte(&buf, '}'));
+    IFOK(s, natsBuf_AppendByte(buf, '}'));
 
-    // Send the request
-    IFOK_JSR(s, natsConnection_Request(&resp, js->nc, subj, natsBuf_Data(&buf), natsBuf_Len(&buf), o.Wait));
-    // Unmarshal response
-    IFOK(s, _unmarshalGetMsgResp(msg, resp, errCode));
+    if (s == NATS_OK)
+    {
+        *newSubj = subj;
+        *wait    = o.Wait;
+    }
+    else
+        NATS_FREE(subj);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// Builds the subject and the payload of a "direct get message" request, and
+// returns the request timeout in `wait`. When getting the last message for a
+// subject, the request has no payload and `buf` is left untouched. On success,
+// the caller is responsible for freeing `*newSubj`, and for the cleanup of
+// `buf`, which must have been initialized prior to this call.
+static natsStatus
+_buildDirectGetMsgReq(char **newSubj, natsBuffer *buf, int64_t *wait, jsCtx *js,
+                      const char *stream, jsOptions *opts, const jsStreamMsgGetReq *req)
+{
+    natsStatus          s       = NATS_OK;
+    char                *subj   = NULL;
+    natsConnection      *nc     = NULL;
+    bool                freePfx = false;
+    bool                comma   = false;
+    bool                doLBS   = !nats_IsStringEmpty(req->lastBySubject);
+    jsOptions           o;
+
+    s = js_setOpts(&nc, &freePfx, js, opts, &o);
+    if (s == NATS_OK)
+    {
+        if (doLBS)
+        {
+            if (nats_asprintf(&subj, jsApiDirectMsgGetLastBySubjectT, js_lenWithoutTrailingDot(o.Prefix), o.Prefix, stream, req->lastBySubject) < 0)
+                s = nats_setDefaultError(NATS_NO_MEMORY);
+        }
+        else
+        {
+            if (nats_asprintf(&subj, jsApiDirectMsgGetT, js_lenWithoutTrailingDot(o.Prefix), o.Prefix, stream) < 0)
+                s = nats_setDefaultError(NATS_NO_MEMORY);
+        }
+        if (freePfx)
+            NATS_FREE((char*) o.Prefix);
+    }
+    // Getting the last message for a subject is expressed in the subject
+    // itself, so such request has no payload.
+    if ((s == NATS_OK) && !doLBS)
+    {
+        IFOK(s, natsBuf_AppendByte(buf, '{'));
+        if ((s == NATS_OK) && (req->seq > 0))
+        {
+            comma = true;
+            s = nats_marshalULong(buf, false, "seq", req->seq);
+        }
+        if ((s == NATS_OK) && !nats_IsStringEmpty(req->nextBySubject))
+        {
+            if (comma)
+                s = natsBuf_AppendByte(buf, ',');
+
+            IFOK(s, natsBuf_Append(buf, "\"next_by_subj\":\"", -1));
+            IFOK(s, natsBuf_Append(buf, req->nextBySubject, -1));
+            IFOK(s, natsBuf_AppendByte(buf, '"'));
+        }
+        IFOK(s, natsBuf_AppendByte(buf, '}'));
+    }
+
+    if (s == NATS_OK)
+    {
+        *newSubj = subj;
+        *wait    = o.Wait;
+    }
+    else
+        NATS_FREE(subj);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// Validates `req`, then builds the subject and the payload of the request.
+// When the request has no payload, `buf` is left empty (natsBuf_Len() is 0).
+static natsStatus
+_buildStreamMsgGetReq(char **newSubj, natsBuffer *buf, int64_t *wait, jsCtx *js,
+                      const char *stream, jsOptions *opts, const jsStreamMsgGetReq *req)
+{
+    natsStatus s;
+
+    if ((js == NULL) || (req == NULL))
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    if (nats_IsStringEmpty(stream))
+        return nats_setError(NATS_INVALID_ARG, "%s", jsErrStreamNameRequired);
+
+    if (req->direct)
+    {
+        // Selector combinations are left to the server (see js_DirectGetMsg()).
+        s = _buildDirectGetMsgReq(newSubj, buf, wait, js, stream, opts, req);
+    }
+    else
+    {
+        bool bySeq  = (req->seq > 0);
+        bool bySubj = !nats_IsStringEmpty(req->lastBySubject);
+
+        // Exactly one of a sequence or a subject, and no "next by subject".
+        if ((bySeq == bySubj) || !nats_IsStringEmpty(req->nextBySubject))
+            return nats_setDefaultError(NATS_INVALID_ARG);
+
+        s = _buildGetMsgReq(newSubj, buf, wait, js, stream, opts, req);
+    }
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// Turns the outcome of a "get message" request into the user's message.
+// Always consumes `resp`.
+static natsStatus
+_processStreamMsgGetResp(natsMsg **msg, natsMsg *resp, natsStatus reqStatus,
+                         bool direct, jsErrCode *errCode)
+{
+    natsStatus s = reqStatus;
+
+    if (s != NATS_OK)
+    {
+        // No responders means "JetStream not enabled", except for a direct
+        // get, which the stream may simply not allow.
+        if (!direct && (s == NATS_NO_RESPONDERS) && (errCode != NULL))
+            *errCode = JSNotEnabledErr;
+    }
+    else if (direct)
+    {
+        // Converted in place: the response becomes the user's message.
+        s = js_directGetMsgToJSMsg(resp);
+        if (s == NATS_OK)
+        {
+            *msg = resp;
+            resp = NULL;
+        }
+    }
+    else
+        s = _unmarshalGetMsgResp(msg, resp, errCode);
+
+    natsMsg_Destroy(resp);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+js_getStreamMsg(natsMsg **msg, jsCtx *js, const char *stream, jsOptions *opts,
+                const jsStreamMsgGetReq *req, jsErrCode *errCode)
+{
+    natsStatus          s = NATS_OK;
+    natsStatus          reqStatus = NATS_OK;
+    char                *subj   = NULL;
+    natsMsg             *resp   = NULL;
+    int64_t             wait    = 0;
+    char                buffer[64];
+    natsBuffer          buf     = NATS_EMPTY_BUFFER;
+
+    if (errCode != NULL)
+        *errCode = 0;
+
+    if (msg == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    s = natsBuf_InitWithBackend(&buf, buffer, 0, sizeof(buffer));
+    IFOK(s, _buildStreamMsgGetReq(&subj, &buf, &wait, js, stream, opts, req));
+    if (s == NATS_OK)
+    {
+        // Send the request, then process the response (or the failure).
+        reqStatus = natsConnection_Request(&resp, js->nc, subj, natsBuf_Data(&buf), natsBuf_Len(&buf), wait);
+        s = _processStreamMsgGetResp(msg, resp, reqStatus, req->direct, errCode);
+    }
 
     natsBuf_Cleanup(&buf);
-    natsMsg_Destroy(resp);
     NATS_FREE(subj);
 
     return NATS_UPDATE_ERR_STACK(s);
@@ -1993,7 +2159,8 @@ _getMsg(natsMsg **msg, jsCtx *js, const char *stream, uint64_t seq, const char *
 natsStatus
 js_GetMsg(natsMsg **msg, jsCtx *js, const char *stream, uint64_t seq, jsOptions *opts, jsErrCode *errCode)
 {
-    natsStatus s;
+    natsStatus          s;
+    jsStreamMsgGetReq   req;
 
     if (errCode != NULL)
         *errCode = 0;
@@ -2001,14 +2168,18 @@ js_GetMsg(natsMsg **msg, jsCtx *js, const char *stream, uint64_t seq, jsOptions 
     if (seq < 1)
         return nats_setDefaultError(NATS_INVALID_ARG);
 
-    s = _getMsg(msg, js, stream, seq, NULL, opts, errCode);
+    memset(&req, 0, sizeof(req));
+    req.seq = seq;
+
+    s = js_getStreamMsg(msg, js, stream, opts, &req, errCode);
     return NATS_UPDATE_ERR_STACK(s);
 }
 
 natsStatus
 js_GetLastMsg(natsMsg **msg, jsCtx *js, const char *stream, const char *subject, jsOptions *opts, jsErrCode *errCode)
 {
-    natsStatus s;
+    natsStatus          s;
+    jsStreamMsgGetReq   req;
 
     if (errCode != NULL)
         *errCode = 0;
@@ -2016,7 +2187,77 @@ js_GetLastMsg(natsMsg **msg, jsCtx *js, const char *stream, const char *subject,
     if (nats_IsStringEmpty(subject))
         return nats_setDefaultError(NATS_INVALID_ARG);
 
-    s = _getMsg(msg, js, stream, 0, subject, opts, errCode);
+    memset(&req, 0, sizeof(req));
+    req.lastBySubject = subject;
+
+    s = js_getStreamMsg(msg, js, stream, opts, &req, errCode);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// State kept until the response to an asynchronous "get message" request has
+// been dispatched to the user callback.
+typedef struct __jsGetMsgReq
+{
+    js_getMsgCb cb;
+    void        *closure;
+    bool        direct;
+
+} jsGetMsgReq;
+
+// Invoked when the response to the request sent by js_getStreamMsgAsync()
+// is available.
+static void
+_getStreamMsgAsyncDone(natsMsg *resp, natsStatus s, void *closure)
+{
+    jsGetMsgReq *req  = (jsGetMsgReq*) closure;
+    natsMsg     *msg  = NULL;
+    jsErrCode   jerr  = 0;
+
+    s = _processStreamMsgGetResp(&msg, resp, s, req->direct, &jerr);
+
+    (req->cb)(msg, s, jerr, req->closure);
+
+    NATS_FREE(req);
+}
+
+natsStatus
+js_getStreamMsgAsync(jsCtx *js, const char *stream, jsOptions *opts,
+                     const jsStreamMsgGetReq *req, js_getMsgCb cb, void *closure)
+{
+    natsStatus  s       = NATS_OK;
+    char        *subj   = NULL;
+    jsGetMsgReq *r      = NULL;
+    int64_t     wait    = 0;
+    char        buffer[64];
+    natsBuffer  buf     = NATS_EMPTY_BUFFER;
+
+    if (cb == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    s = natsBuf_InitWithBackend(&buf, buffer, 0, sizeof(buffer));
+    IFOK(s, _buildStreamMsgGetReq(&subj, &buf, &wait, js, stream, opts, req));
+    if (s == NATS_OK)
+    {
+        r = (jsGetMsgReq*) NATS_CALLOC(1, sizeof(jsGetMsgReq));
+        if (r == NULL)
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        else
+        {
+            r->cb      = cb;
+            r->closure = closure;
+            r->direct  = req->direct;
+        }
+    }
+    // Send the request without waiting for the response.
+    IFOK(s, js_requestAsync(js, subj, natsBuf_Data(&buf), natsBuf_Len(&buf),
+                            wait, _getStreamMsgAsyncDone, (void*) r));
+
+    if (s != NATS_OK)
+        NATS_FREE(r);
+
+    natsBuf_Cleanup(&buf);
+    NATS_FREE(subj);
+
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -2031,7 +2272,7 @@ jsDirectGetMsgOptions_Init(jsDirectGetMsgOptions *opts)
 }
 
 natsStatus
-js_directGetMsgToJSMsg(const char *stream, natsMsg *msg)
+js_directGetMsgToJSMsg(natsMsg *msg)
 {
     natsStatus          s;
     const char          *val = NULL;
@@ -2088,80 +2329,19 @@ js_directGetMsgToJSMsg(const char *stream, natsMsg *msg)
 natsStatus
 js_DirectGetMsg(natsMsg **msg, jsCtx *js, const char *stream, jsOptions *opts, jsDirectGetMsgOptions *dgOpts)
 {
-    natsStatus          s = NATS_OK;
-    char                *subj   = NULL;
-    natsMsg             *resp   = NULL;
-    natsConnection      *nc     = NULL;
-    bool                freePfx = false;
-    bool                comma   = false;
-    bool                doLBS   = false;
-    jsOptions           o;
-    char                buffer[64];
-    natsBuffer          buf = NATS_EMPTY_BUFFER;
+    natsStatus          s;
+    jsStreamMsgGetReq   req;
 
-    if ((msg == NULL) || (js == NULL) || (dgOpts == NULL))
+    if ((msg == NULL) || (dgOpts == NULL))
         return nats_setDefaultError(NATS_INVALID_ARG);
 
-    if (nats_IsStringEmpty(stream))
-        return nats_setError(NATS_INVALID_ARG, "%s", jsErrStreamNameRequired);
+    memset(&req, 0, sizeof(req));
+    req.direct        = true;
+    req.seq           = dgOpts->Sequence;
+    req.lastBySubject = dgOpts->LastBySubject;
+    req.nextBySubject = dgOpts->NextBySubject;
 
-    doLBS = !nats_IsStringEmpty(dgOpts->LastBySubject);
-
-    s = js_setOpts(&nc, &freePfx, js, opts, &o);
-    if (s == NATS_OK)
-    {
-        if (doLBS)
-        {
-            if (nats_asprintf(&subj, jsApiDirectMsgGetLastBySubjectT, js_lenWithoutTrailingDot(o.Prefix), o.Prefix, stream, dgOpts->LastBySubject) < 0)
-                s = nats_setDefaultError(NATS_NO_MEMORY);
-        }
-        else
-        {
-            if (nats_asprintf(&subj, jsApiDirectMsgGetT, js_lenWithoutTrailingDot(o.Prefix), o.Prefix, stream) < 0)
-                s = nats_setDefaultError(NATS_NO_MEMORY);
-        }
-        if (freePfx)
-            NATS_FREE((char*) o.Prefix);
-    }
-    if ((s == NATS_OK) && doLBS)
-    {
-        IFOK(s, natsConnection_Request(&resp, js->nc, subj, NULL, 0, o.Wait));
-    }
-    else if (s == NATS_OK)
-    {
-        IFOK(s, natsBuf_InitWithBackend(&buf, buffer, 0, sizeof(buffer)));
-        IFOK(s, natsBuf_AppendByte(&buf, '{'));
-        if ((s == NATS_OK) && (dgOpts->Sequence > 0))
-        {
-            comma = true;
-            s = nats_marshalULong(&buf, false, "seq", dgOpts->Sequence);
-        }
-        if ((s == NATS_OK) && !nats_IsStringEmpty(dgOpts->NextBySubject))
-        {
-            if (comma)
-                s = natsBuf_AppendByte(&buf, ',');
-
-            comma = true;
-            IFOK(s, natsBuf_Append(&buf, "\"next_by_subj\":\"", -1));
-            IFOK(s, natsBuf_Append(&buf, dgOpts->NextBySubject, -1));
-            IFOK(s, natsBuf_AppendByte(&buf, '"'));
-        }
-        IFOK(s, natsBuf_AppendByte(&buf, '}'));
-        // Send the request
-        IFOK(s, natsConnection_Request(&resp, js->nc, subj, natsBuf_Data(&buf), natsBuf_Len(&buf), o.Wait));
-
-        natsBuf_Cleanup(&buf);
-    }
-    // Convert the response to a JS message returned to the user.
-    IFOK(s, js_directGetMsgToJSMsg(stream, resp));
-
-    NATS_FREE(subj);
-
-    if (s == NATS_OK)
-        *msg = resp;
-    else
-        natsMsg_Destroy(resp);
-
+    s = js_getStreamMsg(msg, js, stream, opts, &req, NULL);
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -3541,6 +3721,126 @@ js_DeleteConsumer(jsCtx *js, const char *stream, const char *consumer,
     IFOK(s, _unmarshalSuccessResp(&success, resp, pErr));
     if ((s == NATS_OK) && !success)
         s = nats_setError(s, "failed to delete consumer '%s'", consumer);
+
+    NATS_FREE(subj);
+    natsMsg_Destroy(resp);
+
+    if ((s == NATS_NOT_FOUND) && ((*pErr) == JSConsumerNotFoundErr))
+    {
+        nats_clearLastError();
+        return s;
+    }
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+static natsStatus
+_unmarshalConsumerResetResp(jsConsumerResetResponse **new_crr, natsMsg *resp, jsErrCode *errCode)
+{
+    nats_JSON                   *json = NULL;
+    jsApiResponse               ar;
+    jsConsumerResetResponse     *crr  = NULL;
+    natsStatus                  s;
+
+    s = js_unmarshalResponse(&ar, &json, resp);
+    if (s != NATS_OK)
+        return NATS_UPDATE_ERR_STACK(s);
+
+    if (js_apiResponseIsErr(&ar))
+    {
+        if (errCode != NULL)
+            *errCode = (int) ar.Error.ErrCode;
+
+        if (ar.Error.ErrCode == JSConsumerNotFoundErr)
+            s = NATS_NOT_FOUND;
+        else
+            s = nats_setError(NATS_ERR, "%s", ar.Error.Description);
+    }
+    else if (new_crr != NULL)
+    {
+        crr = (jsConsumerResetResponse *) NATS_CALLOC(1, sizeof(jsConsumerResetResponse));
+        if (crr == NULL)
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        else
+        {
+            s = nats_JSONGetULong(json, "reset_seq", &(crr->ResetSeq));
+            IFOK(s, js_unmarshalConsumerInfo(json, &(crr->Consumer)));
+            if (s == NATS_OK)
+                *new_crr = crr;
+            else
+                jsConsumerResetResponse_Destroy(crr);
+        }
+    }
+
+    js_freeApiRespContent(&ar);
+    nats_JSONDestroy(json);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+void
+jsConsumerResetResponse_Destroy(jsConsumerResetResponse *crr)
+{
+    if (crr == NULL)
+        return;
+
+    jsConsumerInfo_Destroy(crr->Consumer);
+    NATS_FREE(crr);
+}
+
+natsStatus
+js_ResetConsumer(jsConsumerResetResponse **new_crr, jsCtx *js,
+                 const char *stream, const char *consumer,
+                 uint64_t seq, jsOptions *opts, jsErrCode *errCode)
+{
+    natsStatus          s       = NATS_OK;
+    char                *subj   = NULL;
+    bool                freePfx = false;
+    natsConnection      *nc     = NULL;
+    natsMsg             *resp   = NULL;
+    jsErrCode           jsErr   = 0;
+    jsErrCode           *pErr   = (errCode == NULL ? &jsErr : errCode);
+    jsOptions           o;
+    char                jsonBuf[32];
+    const char          *body   = NULL;
+    int                 bodyLen = 0;
+
+    if (errCode != NULL)
+        *errCode = 0;
+
+    if (js == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    s = _checkStreamName(stream);
+    IFOK(s, js_checkConsName(consumer, false))
+    if (s != NATS_OK)
+        return NATS_UPDATE_ERR_STACK(s);
+
+    s = js_setOpts(&nc, &freePfx, js, opts, &o);
+    if (s == NATS_OK)
+    {
+        if (nats_asprintf(&subj, jsApiConsumerResetT,
+                          js_lenWithoutTrailingDot(o.Prefix), o.Prefix,
+                          stream, consumer) < 0 )
+        {
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        }
+        if (freePfx)
+            NATS_FREE((char*) o.Prefix);
+    }
+
+    if ((s == NATS_OK) && (seq > 0))
+    {
+        // The serialization is guaranteed to fit in the buffer so no need to check the return value here.
+        bodyLen = snprintf(jsonBuf, sizeof(jsonBuf),
+                           "{\"seq\":%" PRIu64 "}", seq);
+        body = jsonBuf;
+    }
+
+    // Send the request
+    IFOK_JSR(s, natsConnection_Request(&resp, nc, subj, body, bodyLen, o.Wait));
+
+    // If we got a response, check for error or return the reset response.
+    IFOK(s, _unmarshalConsumerResetResp(new_crr, resp, pErr));
 
     NATS_FREE(subj);
     natsMsg_Destroy(resp);

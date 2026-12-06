@@ -1,4 +1,4 @@
-// Copyright 2021-2022 The NATS Authors
+// Copyright 2021-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -267,6 +267,15 @@ js_CreateKeyValue(kvStore **new_kv, jsCtx *js, kvConfig *cfg)
         sc.AllowDirect = true;
         sc.RePublish = cfg->RePublish;
 
+        // LimitMarkerTTL enables per-message TTL on the bucket (so
+        // kvStore_CreateWithTTL works) and auto-expires the
+        // delete/purge tombstone markers after the given duration (nanoseconds).
+        if (cfg->LimitMarkerTTL > 0)
+        {
+            sc.AllowMsgTTL = true;
+            sc.SubjectDeleteMarkerTTL = cfg->LimitMarkerTTL;
+        }
+
         if (cfg->Mirror != NULL)
         {
             jsStreamSource *m = cfg->Mirror;
@@ -508,7 +517,45 @@ _getKVOp(natsMsg *msg)
         else if (strcmp(val, kvOpPurgeStr) == 0)
             op = kvOp_Purge;
     }
+    else if(natsMsgHeader_Get(msg, jsNatsMarkerReasonHdr, &val) == NATS_OK)
+    {
+        if (strcmp(val, jsAgeReasonStr) == 0 || strcmp(val, jsPurgeReasonStr) == 0)
+            op = kvOp_Purge;
+        else if (strcmp(val, jsRemoveReasonStr) == 0)
+            op = kvOp_Delete;
+    }
     return op;
+}
+
+static natsStatus
+_createEntryFromMsg(kvEntry **new_entry, bool *deleted, kvStore *kv, natsMsg **msg)
+{
+    natsStatus  s;
+    kvEntry     *e = NULL;
+
+    s = _createEntry(&e, kv, msg);
+    if (s != NATS_OK)
+        return NATS_UPDATE_ERR_STACK(s);
+
+    e->op = _getKVOp(e->msg);
+
+    *deleted   = ((e->op == kvOp_Delete) || (e->op == kvOp_Purge));
+    *new_entry = e;
+
+    return NATS_OK;
+}
+
+// Fills the "get message" request for `subj` at `revision` (latest if 0),
+// direct or not per the bucket's configuration.
+static void
+_initStreamMsgGetReq(jsStreamMsgGetReq *req, kvStore *kv, const char *subj, uint64_t revision)
+{
+    memset(req, 0, sizeof(*req));
+    req->direct = kv->useDirect;
+    if (revision != 0)
+        req->seq = revision;
+    else
+        req->lastBySubject = subj;
 }
 
 static natsStatus
@@ -518,7 +565,7 @@ _getEntry(kvEntry **new_entry, bool *deleted, kvStore *kv, const char *key, uint
     natsMsg     *msg    = NULL;
     kvEntry     *e      = NULL;
     DEFINE_BUF_FOR_SUBJECT;
-    jsDirectGetMsgOptions dgo;
+    jsStreamMsgGetReq greq;
 
     *new_entry = NULL;
     *deleted   = false;
@@ -528,41 +575,22 @@ _getEntry(kvEntry **new_entry, bool *deleted, kvStore *kv, const char *key, uint
 
     BUILD_SUBJECT(KEY_NAME_ONLY, NOT_FOR_A_PUT);
 
-    if (kv->useDirect)
+    if (s == NATS_OK)
     {
-        jsDirectGetMsgOptions_Init(&dgo);
-        if (revision == 0)
-            dgo.LastBySubject = natsBuf_Data(&buf);
-        else
-            dgo.Sequence = revision;
-
-        IFOK(s, js_DirectGetMsg(&msg, kv->js, kv->stream, NULL, &dgo));
-    }
-    else if (revision == 0)
-    {
-        IFOK(s, js_GetLastMsg(&msg, kv->js, kv->stream, natsBuf_Data(&buf), NULL, NULL));
-    }
-    else
-    {
-        IFOK(s, js_GetMsg(&msg, kv->js, kv->stream, revision, NULL, NULL));
+        _initStreamMsgGetReq(&greq, kv, natsBuf_Data(&buf), revision);
+        s = js_getStreamMsg(&msg, kv->js, kv->stream, NULL, &greq, NULL);
     }
     // If a sequence was provided, just make sure that the retrieved
     // message subject matches the request.
     if (revision != 0)
         IFOK(s, (strcmp(natsMsg_GetSubject(msg), natsBuf_Data(&buf)) == 0 ? NATS_OK : NATS_NOT_FOUND));
-    IFOK(s, _createEntry(&e, kv, &msg));
-    if (s == NATS_OK)
-        e->op = _getKVOp(e->msg);
+    IFOK(s, _createEntryFromMsg(&e, deleted, kv, &msg));
 
     natsBuf_Cleanup(&buf);
     natsMsg_Destroy(msg);
 
     if (s == NATS_OK)
-    {
-        if ((e->op == kvOp_Delete) || (e->op == kvOp_Purge))
-            *deleted = true;
         *new_entry = e;
-    }
     else
     {
         kvEntry_Destroy(e);
@@ -608,6 +636,93 @@ kvStore_Get(kvEntry **new_entry, kvStore *kv, const char *key)
     // We don't want stack trace for this error
     if (s == NATS_NOT_FOUND)
         return s;
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+typedef struct __kvGetRequest
+{
+    kvStore     *kv;
+    kvGetCb     cb;
+    void        *cbClosure;
+
+} kvGetRequest;
+
+static void
+_destroyGetRequest(kvGetRequest *req)
+{
+    if (req == NULL)
+        return;
+
+    _releaseKV(req->kv);
+    NATS_FREE(req);
+}
+
+static void
+_getAsyncCb(natsMsg *msg, natsStatus s, jsErrCode jerr, void *closure)
+{
+    kvGetRequest    *req     = (kvGetRequest*) closure;
+    kvEntry         *e       = NULL;
+    bool            deleted  = false;
+
+    IFOK(s, _createEntryFromMsg(&e, &deleted, req->kv, &msg));
+    if ((s == NATS_OK) && deleted)
+    {
+        // A deleted or purged key is reported as not found, the same way
+        // that kvStore_Get() does.
+        kvEntry_Destroy(e);
+        e = NULL;
+        s = NATS_NOT_FOUND;
+    }
+    // We don't want stack trace for this error.
+    if (s == NATS_NOT_FOUND)
+        nats_clearLastError();
+
+    (req->cb)(req->kv, e, s, req->cbClosure);
+
+    natsMsg_Destroy(msg);
+    _destroyGetRequest(req);
+}
+
+natsStatus
+kvStore_GetAsync(kvStore *kv, const char *key, kvGetCb cb, void *closure)
+{
+    natsStatus      s    = NATS_OK;
+    kvGetRequest    *req = NULL;
+    DEFINE_BUF_FOR_SUBJECT;
+    jsStreamMsgGetReq greq;
+
+    if ((kv == NULL) || (cb == NULL))
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    if (!validKey(key))
+        return nats_setError(NATS_INVALID_ARG, "%s", kvErrInvalidKey);
+
+    BUILD_SUBJECT(KEY_NAME_ONLY, NOT_FOR_A_PUT);
+
+    if (s == NATS_OK)
+    {
+        req = (kvGetRequest*) NATS_CALLOC(1, sizeof(kvGetRequest));
+        if (req == NULL)
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        else
+        {
+            _retainKV(kv);
+            req->kv         = kv;
+            req->cb         = cb;
+            req->cbClosure  = closure;
+        }
+    }
+    if (s == NATS_OK)
+    {
+        _initStreamMsgGetReq(&greq, kv, natsBuf_Data(&buf), 0);
+        s = js_getStreamMsgAsync(kv->js, kv->stream, NULL, &greq, _getAsyncCb, (void*) req);
+    }
+
+    natsBuf_Cleanup(&buf);
+
+    if (s != NATS_OK)
+        _destroyGetRequest(req);
+
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -677,8 +792,35 @@ kvStore_PutString(uint64_t *rev, kvStore *kv, const char *key, const char *data)
     return NATS_UPDATE_ERR_STACK(s);
 }
 
+// CAS update carrying an optional per-key TTL (milliseconds). ttl <= 0 means
+// "no TTL" (identical to the pre-existing update). The TTL rides
+// jsPubOptions.MsgTTL; combining it with the CAS predicate in the same publish
+// is what callers would otherwise have to hand-roll. The server enforces the
+// per-message TTL minimum (currently 1 second); the client does not duplicate
+// that check, so a future server-side change needs no client update.
 natsStatus
-kvStore_Create(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len)
+kvStore_UpdateWithTTL(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len,
+                      uint64_t last, int64_t ttl)
+{
+    natsStatus      s;
+    jsPubOptions    po;
+
+    jsPubOptions_Init(&po);
+    if (last == 0)
+        po.ExpectNoMessage = true;
+    else
+        po.ExpectLastSubjectSeq = last;
+    if (ttl > 0)
+        po.MsgTTL = ttl;
+    s = _putEntry(rev, kv, &po, key, data, len);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// create-if-absent carrying an optional per-key TTL. Reuses the marker-aware
+// retry so a re-create over a DEL/PURGE/MaxAge tombstone succeeds AND keeps the
+// TTL on both the initial attempt and the re-create-over-marker attempt.
+natsStatus
+kvStore_CreateWithTTL(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len, int64_t ttl)
 {
     natsStatus s;
     natsStatus ls;
@@ -688,20 +830,34 @@ kvStore_Create(uint64_t *rev, kvStore *kv, const char *key, const void *data, in
     if (kv == NULL)
         return nats_setDefaultError(NATS_INVALID_ARG);
 
-    s = kvStore_Update(rev, kv, key, data, len, 0);
+    s = kvStore_UpdateWithTTL(rev, kv, key, data, len, 0, ttl);
     if (s == NATS_OK)
         return s;
 
     // Since we have tombstones for DEL ops for watchers, this could be from that
-    // so we need to double check.
+    // so we need to double check. Suppress error-stack updates across the probe
+    // so a NATS_NOT_FOUND (or any other _getEntry result) cannot overwrite/clear
+    // the original create error we still want to surface below.
+    nats_doNotUpdateErrStack(true);
     ls = _getEntry(&e, &deleted, kv, key, 0);
+    nats_doNotUpdateErrStack(false);
     if (ls == NATS_OK)
     {
         if (deleted)
-            s = kvStore_Update(rev, kv, key, data, len, kvEntry_Revision(e));
-
+        {
+            // clear original stack error before calling update.
+            nats_clearLastError();
+            s = kvStore_UpdateWithTTL(rev, kv, key, data, len, kvEntry_Revision(e), ttl);
+        }
         kvEntry_Destroy(e);
     }
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+kvStore_Create(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len)
+{
+    natsStatus s = kvStore_CreateWithTTL(rev, kv, key, data, len, 0);
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -713,17 +869,16 @@ kvStore_CreateString(uint64_t *rev, kvStore *kv, const char *key, const char *da
 }
 
 natsStatus
+kvStore_CreateStringWithTTL(uint64_t *rev, kvStore *kv, const char *key, const char *data, int64_t ttl)
+{
+    natsStatus s = kvStore_CreateWithTTL(rev, kv, key, (const void*) data, (int) strlen(data), ttl);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
 kvStore_Update(uint64_t *rev, kvStore *kv, const char *key, const void *data, int len, uint64_t last)
 {
-    natsStatus      s;
-    jsPubOptions    po;
-
-    jsPubOptions_Init(&po);
-    if (last == 0)
-        po.ExpectNoMessage = true;
-    else
-        po.ExpectLastSubjectSeq = last;
-    s = _putEntry(rev, kv, &po, key, data, len);
+    natsStatus s = kvStore_UpdateWithTTL(rev, kv, key, data, len, last, 0);
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -731,6 +886,13 @@ natsStatus
 kvStore_UpdateString(uint64_t *rev, kvStore *kv, const char *key, const char *data, uint64_t last)
 {
     natsStatus s = kvStore_Update(rev, kv, key, (const void*) data, (int) strlen(data), last);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+kvStore_UpdateStringWithTTL(uint64_t *rev, kvStore *kv, const char *key, const char *data, uint64_t last, int64_t ttl)
+{
+    natsStatus s = kvStore_UpdateWithTTL(rev, kv, key, (const void*) data, (int) strlen(data), last, ttl);
     return NATS_UPDATE_ERR_STACK(s);
 }
 
@@ -763,10 +925,13 @@ _delete(kvStore *kv, const char *key, bool purge, const kvPurgeOptions *opts)
             s = natsMsgHeader_Set(msg, kvOpHeader, kvOpDeleteStr);
         }
     }
-    if (purge && (opts != NULL) && (opts->Timeout > 0))
+    if (purge && (opts != NULL) && ((opts->Timeout > 0) || (opts->TTL > 0)))
     {
         jsPubOptions_Init(&o);
-        o.MaxWait = opts->Timeout;
+        if (opts->Timeout > 0)
+            o.MaxWait = opts->Timeout;
+        if (opts->TTL > 0)              // PurgeTTL: the purge marker auto-expires
+            o.MsgTTL = opts->TTL;
         po = &o;
     }
     IFOK(s, js_PublishMsg(NULL, kv->js, msg, po, NULL));
@@ -892,6 +1057,11 @@ _freeWatcher(kvWatcher *w)
     kvStore *kv = NULL;
 
     natsSubscription_Destroy(w->sub);
+    if (w->signal != NULL)
+    {
+        natsMsg_clearNoDestroy(w->signal);
+        natsMsg_Destroy(w->signal);
+    }
     natsMutex_Destroy(w->mu);
     kv = w->kv;
     NATS_FREE(w);
@@ -943,6 +1113,10 @@ GET_NEXT:
     if (w->stopped)
     {
         s = nats_setDefaultError(NATS_ILLEGAL_STATE);
+    }
+    else if (w->cb != NULL)
+    {
+        s = nats_setError(NATS_ILLEGAL_STATE, "%s", kvErrNoNextIfCbSet);
     }
     else if (w->retMarker)
     {
@@ -1047,6 +1221,107 @@ kvStore_Watch(kvWatcher **new_watcher, kvStore *kv, const char *key, const kvWat
     return kvStore_WatchMulti(new_watcher, kv, &subjects, 1, opts);
 }
 
+static void
+_watchCb(natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure)
+{
+    kvWatcher   *w          = (kvWatcher*) closure;
+    natsStatus  s           = NATS_OK;
+    kvEntry     *e          = NULL;
+    kvWatchCb   cb          = NULL;
+    void        *cbClosure  = NULL;
+    bool        ignore      = false;
+    bool        schedule    = false;
+
+    natsMutex_Lock(w->mu);
+    if (w->stopped)
+    {
+        ignore = true;
+    }
+    else if (w->retMarker)
+    {
+        // Will invoke the callback with a NULL entry.
+        // Mark that we should no longer check/return the "init done" marker.
+        w->retMarker = false;
+    }
+    else
+    {
+        uint64_t delta = 0;
+
+        // Use kv->pre here, always.
+        if ((strlen(msg->subject) <= strlen(w->kv->pre)))
+            s = nats_setError(NATS_ERR, "invalid update's subject '%s'", msg->subject);
+
+        if ((s == NATS_OK) && ((nats_IsStringEmpty(msg->reply) ||
+                                ((int) strlen(msg->reply) <= jsAckPrefixLen))))
+        {
+            s = nats_setError(NATS_ERR, "unable to get metadata from '%s'", msg->reply);
+        }
+        IFOK(s, js_getMetaData(msg->reply+jsAckPrefixLen,
+                               NULL, NULL, NULL, NULL, &(msg->seq),
+                               NULL, &(msg->time), &delta, 3));
+        if (s == NATS_OK)
+        {
+            kvOperation op = _getKVOp(msg);
+
+            if (!w->ignoreDel || (op != kvOp_Delete && op != kvOp_Purge))
+            {
+                s = _createEntry(&e, w->kv, &msg);
+                if (s == NATS_OK)
+                {
+                    e->op    = op;
+                    e->delta = delta;
+                }
+            }
+            else
+            {
+                ignore = true;
+            }
+            // Here, regardless of status, need to update this
+            if (!w->initDone)
+            {
+                w->received++;
+                // We set this on the first trip through..
+                if (w->initPending == 0)
+                    w->initPending = delta;
+                if ((w->received > w->initPending) || (delta == 0))
+                {
+                    w->initDone  = true;
+                    w->retMarker = true;
+                    schedule     = true;
+                }
+            }
+        }
+    }
+    cb          = w->cb;
+    cbClosure   = w->cbClosure;
+    natsMutex_Unlock(w->mu);
+
+    if (!ignore)
+        (cb)(w, e, s, cbClosure);
+
+    if (schedule)
+    {
+        nats_lockSubAndDispatcher(sub);
+        s = natsSub_enqueueUserMessage(sub, w->signal);
+        nats_unlockSubAndDispatcher(sub);
+
+        if (s != NATS_OK)
+            (cb)(w, NULL, s, cbClosure);
+    }
+
+
+    // The `msg` variable may be NULL if an entry was created
+    // and took ownership. It is ok since then destroy will be a no-op.
+    natsMsg_Destroy(msg);
+}
+
+static void
+_watchDone(void *closure)
+{
+    kvWatcher   *w = (kvWatcher*) closure;
+    _releaseWatcher(w);
+}
+
 natsStatus
 kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int numKeys, const kvWatchOptions *opts)
 {
@@ -1073,6 +1348,13 @@ kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int 
     if (w == NULL)
         return nats_setDefaultError(NATS_NO_MEMORY);
 
+    s = natsMutex_Create(&(w->mu));
+    if (s != NATS_OK)
+    {
+        NATS_FREE(w);
+        return NATS_UPDATE_ERR_STACK(s);
+    }
+
     _retainKV(kv);
     w->kv = kv;
     w->refs = 1;
@@ -1081,7 +1363,6 @@ kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int 
     {
         // special case for single key to avoid a calloc.
         subscribeSubjects[0] = (char *)keys[0];
-
     }
     else
     {
@@ -1107,7 +1388,6 @@ kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int 
             return nats_setDefaultError(NATS_NO_MEMORY);
         }
     }
-    IFOK(s, natsMutex_Create(&(w->mu)));
     if (s == NATS_OK)
     {
         bool updatesOnly = false;
@@ -1144,26 +1424,61 @@ kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int 
         // Need to explicitly bind to the stream here because the subject
         // we construct may not help find the stream when using mirrors.
         so.Stream = kv->stream;
-        s = js_SubscribeSyncMulti(&(w->sub), kv->js, (const char **)subscribeSubjects, numKeys, NULL, &so, NULL);
+        if ((opts != NULL) && (opts->Callback != NULL))
+        {
+            s = natsMsg_create(&(w->signal), "signal", 6, NULL, 0, NULL, 0, -1);
+            if (s == NATS_OK)
+            {
+                // Prevent this message to be destroyed by the dispatcher.
+                natsMsg_setNoDestroy(w->signal);
+                // Set the callback/closure.
+                w->cb        = opts->Callback;
+                w->cbClosure = opts->Closure;
+                // Retain the watcher.
+                w->refs++;
+                s = js_SubscribeMulti(&(w->sub), kv->js, (const char **)subscribeSubjects, numKeys,
+                                        _watchCb, (void*) w, NULL, &so, NULL);
+                IFOK(s, natsSubscription_SetOnCompleteCB(w->sub, _watchDone, (void*) w));
+                // If we could not create the sub or not set the completion callback,
+                // then we need to manually release here.
+                if (s != NATS_OK)
+                    w->refs--;
+            }
+        }
+        else
+        {
+            s = js_SubscribeSyncMulti(&(w->sub), kv->js, (const char **)subscribeSubjects, numKeys, NULL, &so, NULL);
+        }
         IFOK(s, natsSubscription_SetPendingLimits(w->sub, -1, -1));
         if (s == NATS_OK)
         {
             natsSubscription *sub = w->sub;
 
-            natsSub_Lock(sub);
+            nats_lockSubAndDispatcher(sub);
             if ((opts == NULL) || !updatesOnly)
             {
                 if ((sub->jsi != NULL) && (sub->jsi->pending == 0))
                 {
                     w->initDone = true;
                     w->retMarker = true;
+                    if ((opts != NULL) && (opts->Callback != NULL))
+                        s = natsSub_enqueueUserMessage(sub, w->signal);
                 }
             }
             else
             {
                 w->initDone = true;
             }
-            natsSub_Unlock(sub);
+            nats_unlockSubAndDispatcher(sub);
+        }
+
+        // If there was an error and the subscription was created, we need to
+        // destroy it so that it can invoke the completion callback and release
+        // the watcher (required for async watcher, but can be done in all cases).
+        if ((s != NATS_OK) && (w->sub != NULL))
+        {
+            natsSubscription_Destroy(w->sub);
+            w->sub = NULL;
         }
     }
 
@@ -1174,7 +1489,7 @@ kvStore_WatchMulti(kvWatcher **new_watcher, kvStore *kv, const char **keys, int 
     if (s == NATS_OK)
         *new_watcher = w;
     else
-        _freeWatcher(w);
+        _releaseWatcher(w);
 
     return NATS_UPDATE_ERR_STACK(s);
 }

@@ -273,11 +273,11 @@ endif(NATS_BUILD_WITH_TLS)
 # Versionning and Doc
 
 set(NATS_VERSION_MAJOR  3)
-set(NATS_VERSION_MINOR  13)
+set(NATS_VERSION_MINOR  15)
 set(NATS_VERSION_PATCH  0)
-set(NATS_VERSION_SUFFIX "-beta")
+set(NATS_VERSION_SUFFIX "")
 
-set(NATS_VERSION_REQUIRED_NUMBER 0x030B00)
+set(NATS_VERSION_REQUIRED_NUMBER 0x030F00)
 
 write_basic_package_version_file(
   "${PROJECT_BINARY_DIR}/cnats-config-version.cmake"
@@ -331,6 +331,7 @@ endif(UNIX)
 add_subdirectory(src)
 add_subdirectory(examples)
 add_subdirectory(examples/getstarted)
+add_subdirectory(examples/docs)
 if(NATS_BUILD_STREAMING)
   add_subdirectory(examples/stan)
 endif()

@@ -1,4 +1,4 @@
-// Copyright 2015-2018 The NATS Authors
+// Copyright 2015-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -45,9 +45,13 @@ static inline void natsOptions_unlock(natsOptions *opts)
 #define NATS_OPTS_DEFAULT_RECONNECT_BUF_SIZE    (8 * 1024 * 1024)   // 8 MB
 #define NATS_OPTS_DEFAULT_RECONNECT_JITTER      (100)               // 100 ms
 #define NATS_OPTS_DEFAULT_RECONNECT_JITTER_TLS  (1000)              // 1 second
+#define NATS_OPTS_DEFAULT_FLUSHER_WAIT          (1000)              // 1000 microseconds
 
 natsOptions*
 natsOptions_clone(natsOptions *opts);
+
+natsStatus
+natsOptions_ensureSSLCtx(natsOptions *opts);
 
 natsStatus
 natsOptions_setMicroCallbacks(natsOptions *opts, natsConnectionHandler closedCb, natsErrHandler errCb);
