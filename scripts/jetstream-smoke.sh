@@ -87,7 +87,11 @@ if ! grep -q 'Server is ready' "$WORKDIR/bridge.log"; then
     echo "FAIL: bridge target nats-server did not become ready within 5s"; cat "$WORKDIR/bridge.log"; exit 1
 fi
 
-nats -s "$JS_URL" stream add SENSORS --subjects "js.sensors.>" --storage file --defaults > "$WORKDIR/stream-add.log" 2>&1
+# Newer nats CLIs dropped `stream add --defaults`; a JSON config works on old and new.
+cat > "$WORKDIR/stream.json" <<'JSON'
+{"name":"SENSORS","subjects":["js.sensors.>"],"storage":"file","retention":"limits","discard":"old","num_replicas":1}
+JSON
+nats -s "$JS_URL" stream add --config "$WORKDIR/stream.json" < /dev/null > "$WORKDIR/stream-add.log" 2>&1
 if [ "$?" != "0" ]; then
     echo "FAIL: could not create JetStream stream"; cat "$WORKDIR/stream-add.log"; exit 1
 fi
