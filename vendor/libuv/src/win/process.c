@@ -546,7 +546,7 @@ int make_program_args(char** args, int verbatim_arguments, WCHAR** dst_ptr) {
 
   /* Adjust for potential quotes. Also assume the worst-case scenario that
    * every character needs escaping, so we need twice as much space. */
-  dst_len = dst_len * 2 + arg_count * 2;
+  dst_len = (dst_len * 2 + arg_count * 2) + 1;
 
   /* Allocate buffer for the final command line. */
   dst = uv__malloc(dst_len * sizeof(WCHAR));
@@ -554,38 +554,41 @@ int make_program_args(char** args, int verbatim_arguments, WCHAR** dst_ptr) {
     err = UV_ENOMEM;
     goto error;
   }
-
-  /* Allocate temporary working buffer. */
-  temp_buffer = uv__malloc(temp_buffer_len * sizeof(WCHAR));
-  if (temp_buffer == NULL) {
-    err = UV_ENOMEM;
-    goto error;
-  }
-
-  pos = dst;
-  for (arg = args; *arg; arg++) {
-    ssize_t arg_len;
-
-    /* Convert argument to wide char. */
-    arg_len = uv_wtf8_length_as_utf16(*arg);
-    assert(arg_len > 0);
-    assert(temp_buffer_len >= (size_t) arg_len);
-    uv_wtf8_to_utf16(*arg, temp_buffer, arg_len);
-
-    if (verbatim_arguments) {
-      /* Copy verbatim. */
-      wcscpy(pos, temp_buffer);
-      pos += arg_len - 1;
-    } else {
-      /* Quote/escape, if needed. */
-      pos = quote_cmd_arg(temp_buffer, pos);
+  
+  dst[0] = '\0';
+  if (arg_count > 0) {
+    /* Allocate temporary working buffer. */
+    temp_buffer = uv__malloc(temp_buffer_len * sizeof(WCHAR));
+    if (temp_buffer == NULL) {
+      err = UV_ENOMEM;
+      goto error;
     }
 
-    *pos++ = *(arg + 1) ? L' ' : L'\0';
-    assert(pos <= dst + dst_len);
-  }
+    pos = dst;
+    for (arg = args; *arg; arg++) {
+      ssize_t arg_len;
 
-  uv__free(temp_buffer);
+      /* Convert argument to wide char. */
+      arg_len = uv_wtf8_length_as_utf16(*arg);
+      assert(arg_len > 0);
+      assert(temp_buffer_len >= (size_t) arg_len);
+      uv_wtf8_to_utf16(*arg, temp_buffer, arg_len);
+
+      if (verbatim_arguments) {
+        /* Copy verbatim. */
+        wcscpy(pos, temp_buffer);
+        pos += arg_len - 1;
+      } else {
+        /* Quote/escape, if needed. */
+        pos = quote_cmd_arg(temp_buffer, pos);
+      }
+
+      *pos++ = *(arg + 1) ? L' ' : L'\0';
+      assert(pos <= dst + dst_len);
+    }
+
+    uv__free(temp_buffer);
+  }
 
   *dst_ptr = dst;
   return 0;
@@ -1249,11 +1252,12 @@ static int uv__kill(HANDLE process_handle, int signum) {
    * [0]: https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps */
   if (signum == SIGQUIT) {
     HKEY registry_key;
-    DWORD pid, ret;
-    WCHAR basename[MAX_PATH];
+    DWORD pid;
+    DWORD ret;
+    WCHAR basename[MAX_PATH] = L"";
 
     /* Get target process name. */
-    GetModuleBaseNameW(process_handle, NULL, &basename[0], sizeof(basename));
+    GetModuleBaseNameW(process_handle, NULL, &basename[0], ARRAY_SIZE(basename));
 
     /* Get PID of target process. */
     pid = GetProcessId(process_handle);
@@ -1267,8 +1271,10 @@ static int uv__kill(HANDLE process_handle, int signum) {
         &registry_key);
     if (ret == ERROR_SUCCESS) {
       HANDLE hDumpFile = NULL;
-      WCHAR dump_folder[MAX_PATH], dump_name[MAX_PATH];
-      DWORD dump_folder_len = sizeof(dump_folder), key_type = 0;
+      WCHAR dump_folder[MAX_PATH] = L"";
+      WCHAR dump_name[MAX_PATH];
+      DWORD dump_folder_len = sizeof(dump_folder);
+      DWORD key_type = 0;
       ret = RegGetValueW(registry_key,
                          NULL,
                          L"DumpFolder",
@@ -1277,6 +1283,8 @@ static int uv__kill(HANDLE process_handle, int signum) {
                          (PVOID) dump_folder,
                          &dump_folder_len);
       if (ret != ERROR_SUCCESS) {
+        /* Discard any partial write from ERROR_MORE_DATA. */
+        dump_folder[0] = L'\0';
         /* Workaround for missing uuid.dll on MinGW. */
         static const GUID FOLDERID_LocalAppData_libuv = {
           0xf1b32785, 0x6fba, 0x4fcf,
@@ -1284,79 +1292,82 @@ static int uv__kill(HANDLE process_handle, int signum) {
         };
 
         /* Default value for `dump_folder` is `%LOCALAPPDATA%\CrashDumps`. */
-        WCHAR* localappdata;
-        SHGetKnownFolderPath(&FOLDERID_LocalAppData_libuv,
-                             0,
-                             NULL,
-                             &localappdata);
-        _snwprintf_s(dump_folder,
-                     ARRAY_SIZE(dump_folder),
-                     _TRUNCATE,
-                     L"%ls\\CrashDumps",
-                     localappdata);
+        WCHAR* localappdata = NULL;
+        if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData_libuv,
+                                           0,
+                                           NULL,
+                                           &localappdata))) {
+          _snwprintf_s(dump_folder,
+                       ARRAY_SIZE(dump_folder),
+                       _TRUNCATE,
+                       L"%ls\\CrashDumps",
+                       localappdata);
+        }
         CoTaskMemFree(localappdata);
       }
       RegCloseKey(registry_key);
 
-      /* Create dump folder if it doesn't already exist. */
-      CreateDirectoryW(dump_folder, NULL);
+      if (dump_folder[0] != L'\0') {
+        /* Create dump folder if it doesn't already exist. */
+        CreateDirectoryW(dump_folder, NULL);
 
-      /* Construct dump filename from process name and PID. */
-      _snwprintf_s(dump_name,
-                   ARRAY_SIZE(dump_name),
-                   _TRUNCATE,
-                   L"%ls\\%ls.%d.dmp",
-                   dump_folder,
-                   basename,
-                   pid);
+        /* Construct dump filename from process name and PID. */
+        _snwprintf_s(dump_name,
+                     ARRAY_SIZE(dump_name),
+                     _TRUNCATE,
+                     L"%ls\\%ls.%d.dmp",
+                     dump_folder,
+                     basename,
+                     pid);
 
-      hDumpFile = CreateFileW(dump_name,
-                              GENERIC_WRITE,
-                              0,
-                              NULL,
-                              CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL,
-                              NULL);
-      if (hDumpFile != INVALID_HANDLE_VALUE) {
-        DWORD dump_options, sym_options;
-        FILE_DISPOSITION_INFO DeleteOnClose = { TRUE };
+        hDumpFile = CreateFileW(dump_name,
+                                GENERIC_WRITE,
+                                0,
+                                NULL,
+                                CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL,
+                                NULL);
+        if (hDumpFile != INVALID_HANDLE_VALUE) {
+          DWORD dump_options, sym_options;
+          FILE_DISPOSITION_INFO DeleteOnClose = { TRUE };
 
-        /* If something goes wrong while writing it out, delete the file. */
-        SetFileInformationByHandle(hDumpFile,
-                                   FileDispositionInfo,
-                                   &DeleteOnClose,
-                                   sizeof(DeleteOnClose));
+          /* If something goes wrong while writing it out, delete the file. */
+          SetFileInformationByHandle(hDumpFile,
+                                     FileDispositionInfo,
+                                     &DeleteOnClose,
+                                     sizeof(DeleteOnClose));
 
-        /* Tell wine to dump ELF modules as well. */
-        sym_options = SymGetOptions();
-        SymSetOptions(sym_options | 0x40000000);
+          /* Tell wine to dump ELF modules as well. */
+          sym_options = SymGetOptions();
+          SymSetOptions(sym_options | 0x40000000);
 
 /* MiniDumpWithAvxXStateContext might be undef in server2012r2 or mingw < 12 */
 #ifndef MiniDumpWithAvxXStateContext
 #define MiniDumpWithAvxXStateContext 0x00200000
 #endif
-        /* We default to a fairly complete dump.  In the future, we may want to
-         * allow clients to customize what kind of dump to create. */
-        dump_options = MiniDumpWithFullMemory |
-                       MiniDumpIgnoreInaccessibleMemory |
-                       MiniDumpWithAvxXStateContext;
+          /* We default to a fairly complete dump.  In the future, we may want to
+           * allow clients to customize what kind of dump to create. */
+          dump_options = MiniDumpWithFullMemory |
+                         MiniDumpIgnoreInaccessibleMemory |
+                         MiniDumpWithAvxXStateContext;
 
-        if (MiniDumpWriteDump(process_handle,
-                              pid,
-                              hDumpFile,
-                              dump_options,
-                              NULL,
-                              NULL,
-                              NULL)) {
-          /* Don't delete the file on close if we successfully wrote it out. */
-          FILE_DISPOSITION_INFO DontDeleteOnClose = { FALSE };
-          SetFileInformationByHandle(hDumpFile,
-                                     FileDispositionInfo,
-                                     &DontDeleteOnClose,
-                                     sizeof(DontDeleteOnClose));
+          if (MiniDumpWriteDump(process_handle,
+                                pid,
+                                hDumpFile,
+                                dump_options,
+                                NULL,
+                                NULL,
+                                NULL)) {
+            /* Don't delete the file on close if we successfully wrote it out. */
+            FILE_DISPOSITION_INFO DontDeleteOnClose = { FALSE };
+            SetFileInformationByHandle(hDumpFile,
+                                       FileDispositionInfo,
+                                       &DontDeleteOnClose,
+                                       sizeof(DontDeleteOnClose));
+          }
+          SymSetOptions(sym_options);
+          CloseHandle(hDumpFile);
         }
-        SymSetOptions(sym_options);
-        CloseHandle(hDumpFile);
       }
     }
   }

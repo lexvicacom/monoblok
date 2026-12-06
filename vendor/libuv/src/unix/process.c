@@ -42,6 +42,10 @@
 #elif defined(_AIX)
 #define _PATH_DEFPATH "/opt/freeware/bin:/usr/bin:/bin"
 #endif
+/* Some platforms (e.g. Solaris) do not define this in <paths.h>. */
+#ifndef _PATH_DEFPATH
+#define _PATH_DEFPATH "/usr/bin:/bin"
+#endif
 #ifndef NAME_MAX
 #define NAME_MAX 255
 #endif
@@ -205,6 +209,23 @@ void uv__wait_children(uv_loop_t* loop) {
  * avoided. Since this isn't called on those targets, the function
  * doesn't even need to be defined for them.
  */
+/* Raise a socket buffer to at least `size` bytes but never shrink it: the
+ * defaults differ wildly between platforms (8 KiB on macOS, ~208 KiB on Linux)
+ * and a smaller buffer means more wake-ups per bulk transfer over stdio.
+ */
+static void uv__process_stdio_bufsize(int fd, int opt, int size) {
+  socklen_t len;
+  int cur;
+
+  len = sizeof(cur);
+  if (getsockopt(fd, SOL_SOCKET, opt, &cur, &len))
+    cur = 0;
+
+  if (cur < size)
+    setsockopt(fd, SOL_SOCKET, opt, &size, sizeof(size));
+}
+
+
 static int uv__process_init_stdio(uv_stdio_container_t* container, int fds[2]) {
   int mask;
   int fd;
@@ -228,8 +249,8 @@ static int uv__process_init_stdio(uv_stdio_container_t* container, int fds[2]) {
 
       if (ret == 0)
         for (i = 0; i < 2; i++) {
-          setsockopt(fds[i], SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
-          setsockopt(fds[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+          uv__process_stdio_bufsize(fds[i], SO_RCVBUF, size);
+          uv__process_stdio_bufsize(fds[i], SO_SNDBUF, size);
         }
     }
 
@@ -464,6 +485,12 @@ static void uv__spawn_init_can_use_setsid(void) {
 
 
 static void uv__spawn_init_posix_spawn(void) {
+#if defined(__OpenBSD__)
+  /* Always use fork(). Its posix_spawn() works different from other
+   * Unices in that it returns 0 instead of EACCES or ENOENT for paths
+   * that don't exist. See https://github.com/libuv/libuv/issues/5240.
+   */
+#else
 #if !defined(__linux__) && !defined(_AIX) && !defined(__PASE__)
   posix_spawn_works = 1;
 #elif !defined(__ANDROID__)
@@ -500,6 +527,7 @@ static void uv__spawn_init_posix_spawn(void) {
   /* Otherwise, if SETSID is defined, we can use it
    * (added in glibc 2.26 circa 2017). */
   posix_spawn_can_use_setsid = 1;
+#endif
 #endif
 }
 
@@ -730,7 +758,6 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
   const char *p;
   const char *z;
   const char *path;
-  size_t l;
   size_t k;
   int err;
   int seen_eacces;
@@ -776,19 +803,16 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
   if (k > NAME_MAX)
     return ENAMETOOLONG;
 
-  l = strnlen(path, PATH_MAX - 1) + 1;
-
-  for (p = path;; p = z) {
+  p = path;
+  do {
     /* Compose the new process file from the entry in the PATH
      * environment variable and the actual file name */
-    char b[PATH_MAX + NAME_MAX];
+    char b[PATH_MAX + NAME_MAX + 1];
     z = strchr(p, ':');
     if (!z)
       z = p + strlen(p);
-    if ((size_t)(z - p) >= l) {
-      if (!*z++)
-        break;
-
+    if ((size_t)(z - p) >= PATH_MAX) {
+      p = z + 1;
       continue;
     }
     memcpy(b, p, z - p);
@@ -812,10 +836,8 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
     default:
       return err;
     }
-
-    if (!*z++)
-      break;
-  }
+    p = z + 1;
+  } while (*z == ':');
 
   if (seen_eacces)
     return EACCES;

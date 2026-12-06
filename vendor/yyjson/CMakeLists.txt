@@ -3,7 +3,7 @@
 # https://github.com/ibireme/yyjson/blob/master/LICENSE
 
 cmake_minimum_required(VERSION 3.5...3.31)
-project(yyjson VERSION 0.12.0 LANGUAGES C)
+project(yyjson VERSION 0.13.0 LANGUAGES C)
 set(YYJSON_SOVERSION 0)
 
 
@@ -40,12 +40,15 @@ set_property(CACHE YYJSON_SANITIZER PROPERTY STRINGS "" address undefined memory
 option(YYJSON_DISABLE_READER "Disable JSON reader" OFF)
 option(YYJSON_DISABLE_WRITER "Disable JSON writer" OFF)
 option(YYJSON_DISABLE_INCR_READER "Disable incremental reader" OFF)
+option(YYJSON_DISABLE_FILE "Disable file/fp read and write APIs" OFF)
 option(YYJSON_DISABLE_UTILS "Disable JSON Pointer, JSON Patch, JSON Merge Patch" OFF)
 option(YYJSON_DISABLE_FAST_FP_CONV "Disable custom floating-point number conversion" OFF)
 option(YYJSON_DISABLE_NON_STANDARD "Disable non-standard JSON support" OFF)
 option(YYJSON_DISABLE_UTF8_VALIDATION "Disable UTF-8 validation" OFF)
 option(YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS "Disable unaligned memory access explicit" OFF)
+option(YYJSON_FREESTANDING "Build without libc (freestanding)" OFF)
 option(YYJSON_READER_DEPTH_LIMIT "Set a depth limit for reading nested objects/arrays, 0 for unlimited" 0)
+option(YYJSON_WRITER_DEPTH_LIMIT "Set a depth limit for writing nested objects/arrays, 0 for unlimited" 0)
 
 
 # ------------------------------------------------------------------------------
@@ -63,6 +66,9 @@ endif()
 if(YYJSON_DISABLE_INCR_READER)
     target_compile_definitions(yyjson PUBLIC YYJSON_DISABLE_INCR_READER)
 endif()
+if(YYJSON_DISABLE_FILE)
+    target_compile_definitions(yyjson PUBLIC YYJSON_DISABLE_FILE)
+endif()
 if(YYJSON_DISABLE_UTILS)
     target_compile_definitions(yyjson PUBLIC YYJSON_DISABLE_UTILS)
 endif()
@@ -78,8 +84,14 @@ endif()
 if(YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS)
     target_compile_definitions(yyjson PUBLIC YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS)
 endif()
+if(YYJSON_FREESTANDING)
+    target_compile_definitions(yyjson PUBLIC YYJSON_FREESTANDING)
+endif()
 if(YYJSON_READER_DEPTH_LIMIT GREATER 0)
     target_compile_definitions(yyjson PUBLIC YYJSON_READER_DEPTH_LIMIT=${YYJSON_READER_DEPTH_LIMIT})
+endif()
+if(YYJSON_WRITER_DEPTH_LIMIT GREATER 0)
+    target_compile_definitions(yyjson PUBLIC YYJSON_WRITER_DEPTH_LIMIT=${YYJSON_WRITER_DEPTH_LIMIT})
 endif()
 
 
@@ -568,7 +580,7 @@ if(YYJSON_BUILD_MISC)
         set_default_xcode_property(make_tables)
     endif()
 
-    # depth-limit experiment; only does anything if YYJSON_READER_DEPTH_LIMIT is set
+    # depth-limit experiment; only does anything if a DEPTH_LIMIT is set
     add_executable(experiment_depth_limit "misc/experiment_depth_limit.c")
     target_link_libraries(experiment_depth_limit PRIVATE yyjson)
     if(XCODE)
