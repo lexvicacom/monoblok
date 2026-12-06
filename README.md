@@ -133,4 +133,6 @@ It's open source, without restrictions (per MIT license re attribution) or paid 
 
 ## License
 
+Copyright (c) 2026 Alex Reid.
+
 MIT. See `LICENSE`.
