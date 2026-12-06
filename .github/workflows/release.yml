@@ -133,10 +133,18 @@ jobs:
 
       - name: Smoke container image
         if: matrix.container
+        env:
+          MONOBLOK_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && steps.ver.outputs.version || '' }}
         run: |
           set -eu
-          docker build --build-arg MONOBLOK_BIN=build-package/monoblok -t monoblok:release-smoke .
+          docker buildx build --load --platform "${{ steps.image.outputs.platform }}" \
+            --build-arg MONOBLOK_VERSION --build-arg MONOBLOK_GIT_COMMIT="$GITHUB_SHA" \
+            -t monoblok:release-smoke .
           docker run --rm monoblok:release-smoke --version
+          libraries="$(docker run --rm -e LD_TRACE_LOADED_OBJECTS=1 monoblok:release-smoke --version)"
+          printf '%s\n' "$libraries"
+          printf '%s\n' "$libraries" | grep -Fq 'libssl.so.4 => /'
+          printf '%s\n' "$libraries" | grep -Fq 'libcrypto.so.4 => /'
 
       - name: Log in to GHCR
         if: matrix.container
@@ -154,7 +162,8 @@ jobs:
           platforms: ${{ steps.image.outputs.platform }}
           push: true
           build-args: |
-            MONOBLOK_BIN=build-package/monoblok
+            MONOBLOK_VERSION=${{ startsWith(github.ref, 'refs/tags/v') && steps.ver.outputs.version || '' }}
+            MONOBLOK_GIT_COMMIT=${{ github.sha }}
           tags: |
             ${{ steps.image.outputs.image }}:${{ steps.ver.outputs.version }}-${{ steps.image.outputs.arch }}
             ${{ steps.image.outputs.image }}:${{ github.sha }}-${{ steps.image.outputs.arch }}

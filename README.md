@@ -55,9 +55,9 @@ On Raspberry Pi, the helper selects `linux-aarch64` for a 64-bit OS and
 The 32-bit binary targets ARMv6 hard-float Linux with glibc 2.36 or newer,
 such as Raspberry Pi OS Bookworm or newer.
 
-Release binaries require the OpenSSL 3 runtime libraries. On macOS, install them
-with `brew install openssl@3` before running monoblok. On Linux, install your
-distribution's OpenSSL 3 runtime package. Container images include these libraries.
+The standalone release tarballs require OpenSSL 3. Install it with
+`brew install openssl@3` on macOS or your distribution's OpenSSL 3 runtime
+package on Linux.
 
 The directory contains runnable examples. Run the `.sh` files.
 
@@ -65,7 +65,7 @@ To add as a service on systemd Linux, run `scripts/install-systemd.sh`.
 
 ### Container
 
-Multi-arch image:
+The multi-arch image includes OpenSSL 4.
 
 ```sh
 docker run --rm -p 14222:14222 ghcr.io/lexvicacom/monoblok:latest --port 14222
@@ -80,7 +80,7 @@ cmake --build build
 ```
 
 Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang),
-and system OpenSSL (1.1.1, 3.x or 4.x). Release binaries are built against
+and system OpenSSL (1.1.1, 3.x or 4.x). Release tarballs are built against
 OpenSSL 3 (macOS packaging uses Homebrew's `openssl@3`); CI also builds against
 OpenSSL 4 on Ubuntu 26.10. Vendored dependencies keep their own language settings.
 

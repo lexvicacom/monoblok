@@ -27,7 +27,7 @@ sudo bash ./monoblok-*/install-systemd.sh
 sudo systemctl enable --now monoblok
 ```
 
-Release binaries require the system OpenSSL 3 runtime libraries. Install the package for your platform before running monoblok:
+The standalone release tarballs require OpenSSL 3. Install the runtime package for your platform before running monoblok:
 
 | Platform | Command |
 |---|---|
@@ -36,13 +36,15 @@ Release binaries require the system OpenSSL 3 runtime libraries. Install the pac
 | RHEL 9 | `sudo yum install openssl-libs` |
 | macOS | `brew install openssl@3` |
 
-On other Linux releases, install your distribution's OpenSSL 3 runtime package. Container images already include these libraries.
+On other Linux releases, install your distribution's OpenSSL 3 runtime package.
 
 The unpacked directory contains the runnable [examples](examples.html). Run the `.sh` files.
 
 Alternatively, [download the latest release from GitHub](https://github.com/lexvicacom/monoblok/releases/latest) and extract the archive for your platform. This avoids piping the download script into `bash`.
 
 ### Container
+
+The multi-arch image includes OpenSSL 4.
 
 ```sh
 docker run --rm -p 14222:14222 ghcr.io/lexvicacom/monoblok:latest --port 14222
@@ -56,7 +58,7 @@ cmake --build build
 ./build/monoblok --port 14222 --patchbay patchbay.edn
 ```
 
-Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang), and system OpenSSL (1.1.1 or 3.x; 4.x is not supported). libuv, nats.c and yyjson are vendored.
+Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang), and system OpenSSL (1.1.1, 3.x or 4.x). libuv, nats.c and yyjson are vendored.
 
 ## Command line
 

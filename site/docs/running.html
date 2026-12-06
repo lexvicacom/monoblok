@@ -38,18 +38,19 @@
 <p>To install it on Linux, run the bundled installer and start the <a href="#systemd">systemd</a> service:</p>
 <figure class="code"><figcaption><span>shell</span></figcaption><pre><code>sudo bash ./monoblok-*/install-systemd.sh
 sudo systemctl enable --now monoblok</code></pre></figure>
-<p>Release binaries require the system OpenSSL 3 runtime libraries. Install the package for your platform before running monoblok:</p>
+<p>The standalone release tarballs require OpenSSL 3. Install the runtime package for your platform before running monoblok:</p>
 <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Command</th></tr></thead><tbody><tr><td><a href="https://packages.ubuntu.com/noble/libssl3t64" target="_blank" rel="noopener noreferrer">Ubuntu 24.04</a> / <a href="https://packages.debian.org/trixie/libssl3t64" target="_blank" rel="noopener noreferrer">Debian 13</a></td><td><code>sudo apt-get install libssl3t64</code></td></tr><tr><td><a href="https://packages.ubuntu.com/jammy/libssl3" target="_blank" rel="noopener noreferrer">Ubuntu 22.04</a> / <a href="https://packages.debian.org/bookworm/libssl3" target="_blank" rel="noopener noreferrer">Debian 12</a></td><td><code>sudo apt-get install libssl3</code></td></tr><tr><td>RHEL 9</td><td><code>sudo yum install openssl-libs</code></td></tr><tr><td>macOS</td><td><code>brew install openssl@3</code></td></tr></tbody></table></div>
-<p>On other Linux releases, install your distribution's OpenSSL 3 runtime package. Container images already include these libraries.</p>
+<p>On other Linux releases, install your distribution's OpenSSL 3 runtime package.</p>
 <p>The unpacked directory contains the runnable <a href="examples.html">examples</a>. Run the <code>.sh</code> files.</p>
 <p>Alternatively, <a href="https://github.com/lexvicacom/monoblok/releases/latest" target="_blank" rel="noopener noreferrer">download the latest release from GitHub</a> and extract the archive for your platform. This avoids piping the download script into <code>bash</code>.</p>
 <h3 id="container">Container<a class="anchor" href="#container" aria-label="Link to this section">#</a></h3>
+<p>The multi-arch image includes OpenSSL 4.</p>
 <figure class="code"><figcaption><span>shell</span></figcaption><pre><code>docker run --rm -p 14222:14222 ghcr.io/lexvicacom/monoblok:latest --port 14222</code></pre></figure>
 <h3 id="build-from-source">Build from source<a class="anchor" href="#build-from-source" aria-label="Link to this section">#</a></h3>
 <figure class="code"><figcaption><span>shell</span></figcaption><pre><code>cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/monoblok --port 14222 --patchbay patchbay.edn</code></pre></figure>
-<p>Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang), and system OpenSSL (1.1.1 or 3.x; 4.x is not supported). libuv, nats.c and yyjson are vendored.</p>
+<p>Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang), and system OpenSSL (1.1.1, 3.x or 4.x). libuv, nats.c and yyjson are vendored.</p>
 <h2 id="command-line">Command line<a class="anchor" href="#command-line" aria-label="Link to this section">#</a></h2>
 <p>A patchbay file is the only configuration. Pass it positionally or with <code>--patchbay</code>; <code>.edn</code>, <code>.json</code>, <code>.yml</code> and <code>.yaml</code> are accepted.</p>
 <figure class="code"><figcaption><span>shell</span></figcaption><pre><code>monoblok --port 4222 --patchbay patchbay.edn
