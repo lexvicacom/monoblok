@@ -34,20 +34,27 @@ jobs:
             runs-on: ubuntu-22.04-arm
           - platform: macos-aarch64
             runs-on: macos-latest
+            openssl: openssl@3
+          - platform: macos-aarch64-openssl4
+            runs-on: macos-latest
+            openssl: openssl@4
     runs-on: ${{ matrix.runs-on }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install macOS OpenSSL 3
+      - name: Install macOS OpenSSL (${{ matrix.openssl }})
         if: runner.os == 'macOS'
         run: |
-          brew install openssl@3
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          brew install ${{ matrix.openssl }}
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix ${{ matrix.openssl }})" >> "$GITHUB_ENV"
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Server smoke (OpenSSL 4 TLS)
+        if: matrix.openssl == 'openssl@4'
+        run: cmake --build build --target smoke --parallel
 
   test-asan:
     runs-on: ubuntu-22.04

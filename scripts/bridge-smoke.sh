@@ -9,7 +9,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MONO_PORT="${MONO_PORT:-14222}"
 REMOTE_PORT="${REMOTE_PORT:-14888}"
-BIN="$ROOT/build/monoblok"
+BIN="${MONOBLOK_BIN:-$ROOT/build/monoblok}"
 PATCHBAY="/tmp/monoblok-bridge-smoke.edn"
 
 if ! command -v nats-server >/dev/null || ! command -v nats >/dev/null; then

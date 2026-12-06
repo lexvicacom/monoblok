@@ -6,7 +6,7 @@ find_package(Git QUIET)
 set(MONOBLOK_VERSION "" CACHE STRING "Override the detected monoblok version")
 set(MONOBLOK_GIT_COMMIT "" CACHE STRING "Git revision for builds without a checkout")
 
-find_package(OpenSSL 1.1.1...<4 REQUIRED)
+find_package(OpenSSL 1.1.1 REQUIRED)
 
 set(MB_BUILD_PLATFORM "${CMAKE_SYSTEM_NAME}")
 set(MB_BUILD_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
