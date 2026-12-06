@@ -82,7 +82,7 @@ cmake --build build
 Requires CMake 3.22+, a compiler with C23 mode (GCC 11+ or current Apple Clang),
 and system OpenSSL (1.1.1, 3.x or 4.x). Release binaries are built against
 OpenSSL 3 (macOS packaging uses Homebrew's `openssl@3`); CI also builds against
-`openssl@4`. Vendored dependencies keep their own language settings.
+OpenSSL 4 on Ubuntu 26.10. Vendored dependencies keep their own language settings.
 
 ## Running tests
 

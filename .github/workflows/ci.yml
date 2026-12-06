@@ -34,18 +34,24 @@ jobs:
             runs-on: ubuntu-22.04-arm
           - platform: macos-aarch64
             runs-on: macos-latest
-            openssl: openssl@3
-          - platform: macos-aarch64-openssl4
-            runs-on: macos-latest
-            openssl: openssl@4
+          # Ubuntu 26.10 ships OpenSSL 4 in its normal repos.
+          - platform: linux-x86_64-openssl4
+            runs-on: ubuntu-22.04
+            container: ubuntu:26.10
     runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.container }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install macOS OpenSSL (${{ matrix.openssl }})
+      - name: Install macOS OpenSSL 3
         if: runner.os == 'macOS'
         run: |
-          brew install ${{ matrix.openssl }}
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix ${{ matrix.openssl }})" >> "$GITHUB_ENV"
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Install OpenSSL 4 build dependencies
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake git python3 libssl-dev netcat-openbsd
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -53,7 +59,7 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Server smoke (OpenSSL 4 TLS)
-        if: matrix.openssl == 'openssl@4'
+        if: matrix.container
         run: cmake --build build --target smoke --parallel
 
   test-asan:
