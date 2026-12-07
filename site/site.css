@@ -314,13 +314,21 @@ p code, li code { font-size: .9em; }
 .demo-example-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .demo-example-heading h3 { flex: 1 1 220px; margin: 0; }
 .demo-controls > p { margin: 12px 0 22px; }
-.demo-controls #sse-pub-form { margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--line); }
+.demo-controls #sse-sub-form { margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--line); }
+.demo-controls #sse-pub-form .demo-help { margin: 14px 0 8px; }
 .demo-help { font-size: var(--text-ui); margin: -6px 0 14px; }
 .demo-controls .quick-payloads { flex-wrap: wrap; }
 .demo-controls .quick-payloads > button { flex: 1 0 auto; }
 .demo-panel .code-pane pre { min-height: 0; }
 .demo-panel .demo-output { border-top: 1px solid var(--line); }
-.demo-panel .demo-log:empty::before { content: 'Subscribe, then publish a reading to see live messages here'; color: #adc09d; }
+.demo-panel .demo-log:empty::before { content: 'Publish a reading to see live messages here'; color: #adc09d; }
+.demo-log-time { color: #8da083; }
+.demo-log-tag { display: inline-block; min-width: 3.2em; font-weight: 700; }
+.demo-log-line.is-pub .demo-log-tag { color: #adc09d; }
+.demo-log-line.is-msg .demo-log-tag, .demo-log-line.is-msg .demo-log-payload { color: var(--lime); font-weight: 700; }
+.demo-log-line.is-latest .demo-log-tag { color: #a7d7b8; }
+.demo-log-line.is-error .demo-log-tag { color: #f2a699; }
+.demo-log-subject { color: #c5d8aa; }
 .demo-cache { border-top: 1px solid var(--line); }
 .demo-cache summary { padding: 16px 25px; color: var(--muted); font-size: var(--text-ui); cursor: pointer; }
 .demo-cache summary:focus-visible { outline-offset: -4px; }
@@ -453,3 +461,15 @@ footer .affiliation-note small { font-size: 12px; }
 .image-overlay img { display: block; width: 100%; max-height: calc(100dvh - 160px); object-fit: contain; }
 .image-overlay figcaption { margin-top: 12px; color: var(--muted); }
 html:has(.image-overlay[open]) { overflow: hidden; }
+
+/* Visual polish & elevation */
+:root { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
+.workbench { border-radius: 10px; box-shadow: 0 14px 34px -16px rgba(32, 55, 43, 0.16); }
+.signal-art { border-radius: 12px; box-shadow: 0 16px 36px -18px rgba(32, 55, 43, 0.18); }
+.mode-card { border-radius: 10px; box-shadow: 0 8px 24px -16px rgba(32, 55, 43, 0.12); transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease; }
+.mode-card:hover { transform: translateY(-2px); box-shadow: 0 14px 30px -14px rgba(32, 55, 43, 0.18); }
+.button, .demo-button { border-radius: 6px; transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease, box-shadow 150ms ease; }
+.button:hover { transform: translateY(-1px); box-shadow: 0 6px 16px -6px rgba(36, 76, 54, 0.35); }
+.example-tabs button, .signal-controls button, .demo-copy-command { transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease; }
+.demo-input { border-radius: 6px; transition: border-color 150ms ease, box-shadow 150ms ease; }
+.demo-input:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(123, 158, 49, 0.18); outline: none; }

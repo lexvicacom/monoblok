@@ -135,11 +135,26 @@
   function appendLog(kind,value){
     recordReading(kind,value);
     const stamp=new Date().toLocaleTimeString();
-    const body=typeof value==='string'?value:JSON.stringify(value);
-    const marker=kind==='pub'?'->':kind==='msg'?'<-':kind==='latest'?'<=':'!!';
+    const label=kind==='pub'?'SENT':kind==='msg'?'OUT':kind==='latest'?'LATEST':'ERR';
     const line=document.createElement('div');
     line.className=`demo-log-line is-${kind}`;
-    line.textContent=`[${stamp}] ${marker} ${kind} ${body}`;
+    if(value&&typeof value==='object'&&'subject'in value){
+      const timeEl=document.createElement('span');
+      timeEl.className='demo-log-time';
+      timeEl.textContent=`[${stamp}]`;
+      const tagEl=document.createElement('span');
+      tagEl.className='demo-log-tag';
+      tagEl.textContent=label;
+      const subEl=document.createElement('span');
+      subEl.className='demo-log-subject';
+      subEl.textContent=value.subject;
+      const payEl=document.createElement('span');
+      payEl.className='demo-log-payload';
+      payEl.textContent=String(value.payload??'');
+      line.append(timeEl,' ',tagEl,' ',subEl,' ',payEl);
+    }else{
+      line.textContent=`[${stamp}] ${label} ${String(value)}`;
+    }
     logEl.appendChild(line);
     while(logEl.textContent.length>24000&&logEl.firstChild){
       logEl.removeChild(logEl.firstChild);
@@ -161,6 +176,30 @@
     $('sse-sub-button').disabled=false;
     $('sse-stop-button').disabled=true;
     if(updateStatus)setStatus('Stopped');
+  }
+
+  function startSub(){
+    stopSub(false);
+    const subjects=$('sse-subject').value.split(',').map(value=>value.trim()).filter(Boolean);
+    try{
+      if(!subjects.length)throw new Error('Enter a subject to subscribe to');
+      subjects.forEach(subject=>{
+        cancelSubs.push(client().subscribe(subject,msg=>appendLog('msg',msg),{
+          onError:err=>{
+            stopSub(false);
+            appendLog('error',err.message);
+            setStatus('Error','bad',err.message);
+          },
+        }));
+      });
+      $('sse-sub-button').disabled=true;
+      $('sse-stop-button').disabled=false;
+      setStatus('Subscribed','ok',`Subscribed to ${subjects.join(', ')}`);
+    }catch(err){
+      stopSub(false);
+      appendLog('error',err.message);
+      setStatus('Error','bad',err.message);
+    }
   }
 
   async function publishPayload(payload){
@@ -218,8 +257,8 @@
     $('sse-subject').value=key==='alert'?`${subject}.alert, ${subject}.ok`:`${subject}.${suffix}`;
     $('sse-latest-subject').value=`${subject}.${suffix}`;
     $('demo-sub-help').textContent=key==='alert'
-      ?'Subscribe to both subjects, then send 27 first and follow the sample readings in order.'
-      :'Subscribe first, then send the sample readings in order.';
+      ?'Send 27 first, then click the sample readings in order:'
+      :'Click the sample readings in order:';
     const values=key==='alert'?['27',...example.input]:example.input;
     $('sse-payload').value=values[0];
     $('demo-samples').replaceChildren(...values.map(value=>{
@@ -231,7 +270,7 @@
       return button;
     }));
     if(location.protocol==='file:')setStatus('HTTP required','bad','Open this page through the monoblok HTTP server to connect');
-    else setStatus('Ready');
+    else startSub();
   }
   exampleTabs.forEach((tab,index)=>{
     tab.addEventListener('click',()=>selectExample(tab.dataset.demoExample));
@@ -266,27 +305,7 @@
 
   $('sse-sub-form').addEventListener('submit',(event)=>{
     event.preventDefault();
-    stopSub(false);
-    const subjects=$('sse-subject').value.split(',').map(value=>value.trim()).filter(Boolean);
-    try{
-      if(!subjects.length)throw new Error('Enter a subject to subscribe to');
-      subjects.forEach(subject=>{
-        cancelSubs.push(client().subscribe(subject,msg=>appendLog('msg',msg),{
-          onError:err=>{
-            stopSub(false);
-            appendLog('error',err.message);
-            setStatus('Error','bad',err.message);
-          },
-        }));
-      });
-      $('sse-sub-button').disabled=true;
-      $('sse-stop-button').disabled=false;
-      setStatus('Subscribed','ok',`Subscribed to ${subjects.join(', ')}`);
-    }catch(err){
-      stopSub(false);
-      appendLog('error',err.message);
-      setStatus('Error','bad',err.message);
-    }
+    startSub();
   });
 
   $('sse-pub-form').addEventListener('submit',(event)=>{

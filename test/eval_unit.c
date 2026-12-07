@@ -1541,8 +1541,8 @@ static void test_regex_replace(void) {
     CHECK(rx_eval("(re-replace \"a\" \"b\" 1)", "a", 1).err == PB_EVAL_TYPE);
 }
 
-// Wall-clock bound for the budget tests; sanitizer builds run several times slower.
-#if MB_TEST_ASAN
+// Wall-clock bound for the budget tests; sanitizer and unoptimized/coverage builds run slower.
+#if MB_TEST_ASAN || !defined(__OPTIMIZE__)
 #define PERF_LIMIT_SECONDS 20.0
 #else
 #define PERF_LIMIT_SECONDS 2.0
