@@ -3,6 +3,13 @@ set -euo pipefail
 VERSION=v0.4.9
 OS=$(uname -s)
 ARCH=$(uname -m)
+
+if [ "${MONOBLOK_NO_PING:-0}" != 1 ]; then
+  curl --disable --silent --output /dev/null --max-time 2 --get \
+    --data-urlencode "os=$OS" --data-urlencode "arch=$ARCH" \
+    --data-urlencode "version=$VERSION" https://monoblok.host/ping.html || true
+fi
+
 case "$OS-$ARCH" in
   Darwin-arm64)  PLATFORM=macos-aarch64 ;;
   Darwin-x86_64) PLATFORM=macos-x86_64 ;;

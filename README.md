@@ -44,7 +44,9 @@ See [Overview](./docs/overview.md), [Patchbay](./docs/patchbay.md), and the runn
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lexvicacom/monoblok/main/scripts/start.sh | bash
 ```
-The [release helper](./scripts/start.sh) downloads the latest monoblok (macOS/Linux) and extracts it into the current directory. To run the unpacked binary:
+The [release helper](./scripts/start.sh) downloads the latest monoblok (macOS/Linux) and extracts it into the current directory. On startup it sends one HTTPS ping to `monoblok.host`, which logs the request IP, OS, CPU architecture, and requested release version. To skip the ping, use `MONOBLOK_NO_PING=1 bash` after the pipe.
+
+To run the unpacked binary:
 
 ```sh
 ./monoblok-*/monoblok --port 14222 --patchbay ./monoblok-*/patchbay.edn
